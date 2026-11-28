@@ -120,3 +120,78 @@ func TestAutoRefundTimeoutKeepsClaimLocked(t *testing.T) {
 		t.Fatalf("ambiguous refund claim was not locked: %#v", stored)
 	}
 }
+
+func TestSameIdempotencyKeyDoesNotCrossCustomerBoundary(t *testing.T) {
+	db := concurrencyDB(t)
+	ctx := context.Background()
+	product := models.Product{ID: "shared-product", Name: "Switch", Category: "test", Price: 5000, Stock: 2, SKU: "SW-1", IsActive: true, Variants: []models.Variant{}, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	if _, err := db.Collection("products").InsertOne(ctx, product); err != nil {
+		t.Fatal(err)
+	}
+	handler := &Handler{db: db, cfg: &config.Config{PartialPaymentEnabled: false}}
+	item := models.CartItem{ProductID: product.ID, Name: product.Name, Price: product.Price, Quantity: 1}
+	key := "same-key-1234567890"
+	first, _, err := handler.PlaceOrder(ctx, "user-a", []models.CartItem{item}, models.Address{Phone: "9999999999"}, "", "", "full", false, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := handler.PlaceOrder(ctx, "user-b", []models.CartItem{item}, models.Address{Phone: "8888888888"}, "", "", "full", false, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.ID == second.ID || first.UserID == second.UserID {
+		t.Fatalf("idempotency response crossed customer boundary: first=%+v second=%+v", first, second)
+	}
+}
+
+func TestLegacyIdempotencyOrderIsBackfilledOnlyForOwner(t *testing.T) {
+	db := concurrencyDB(t)
+	ctx := context.Background()
+	legacy := models.Order{ID: "legacy-order", UserID: "user-a", IdempotencyKey: "legacy-key-123456", Status: "placed", PaymentStatus: "pending", CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	if _, err := db.Collection("orders").InsertOne(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	handler := &Handler{db: db, cfg: &config.Config{PartialPaymentEnabled: false}}
+	found, ok := handler.findIdempotentOrder(ctx, legacy.IdempotencyKey, "user:user-a", "user-a", false, "")
+	if !ok || found.ID != legacy.ID {
+		t.Fatalf("legacy owner did not recover its order: found=%+v ok=%v", found, ok)
+	}
+	if leaked, ok := handler.findIdempotentOrder(ctx, legacy.IdempotencyKey, "user:user-b", "user-b", false, ""); ok || leaked != nil {
+		t.Fatalf("legacy order leaked to another owner: %+v", leaked)
+	}
+	var stored models.Order
+	if err := db.Collection("orders").FindOne(ctx, bson.M{"_id": legacy.ID}).Decode(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.IdempotencyOwner != "user:user-a" {
+		t.Fatalf("legacy owner was not backfilled: %+v", stored)
+	}
+}
+
+func TestFailedStockReleaseRollsBackAndRaisesReconciliation(t *testing.T) {
+	db := concurrencyDB(t)
+	ctx := context.Background()
+	product := models.Product{ID: "restored-product", Name: "Switch", Category: "test", Price: 5000, Stock: 0, SKU: "SW-2", IsActive: true, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	if _, err := db.Collection("products").InsertOne(ctx, product); err != nil {
+		t.Fatal(err)
+	}
+	order := models.Order{ID: "release-order", Items: []models.OrderItem{{ProductID: product.ID, Quantity: 1}, {ProductID: "missing-product", Quantity: 1}}, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	if _, err := db.Collection("orders").InsertOne(ctx, order); err != nil {
+		t.Fatal(err)
+	}
+	ReleaseStock(ctx, db, &order)
+	var storedProduct models.Product
+	if err := db.Collection("products").FindOne(ctx, bson.M{"_id": product.ID}).Decode(&storedProduct); err != nil {
+		t.Fatal(err)
+	}
+	if storedProduct.Stock != 0 {
+		t.Fatalf("partial stock release was not rolled back: stock=%d", storedProduct.Stock)
+	}
+	var storedOrder bson.M
+	if err := db.Collection("orders").FindOne(ctx, bson.M{"_id": order.ID}).Decode(&storedOrder); err != nil {
+		t.Fatal(err)
+	}
+	if storedOrder["stock_released"] == true || storedOrder["stock_release_reconciliation_required"] != true {
+		t.Fatalf("failed release was not made visible: %#v", storedOrder)
+	}
+}

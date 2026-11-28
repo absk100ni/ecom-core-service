@@ -35,6 +35,7 @@ type CourierProvider interface {
 	PushOrder(ctx context.Context, req ShipmentRequest) (ShipmentResult, error)
 	CreateShipment(ctx context.Context, req ShipmentRequest) (ShipmentResult, error)
 	Track(ctx context.Context, awb string) (TrackingSnapshot, error)
+	GetOrderDetail(ctx context.Context, orderID string) (ProviderOrderDetail, error)
 }
 
 type RateRequest struct {
@@ -58,6 +59,13 @@ type ServiceabilityQuote struct {
 	AutoPickup    bool
 }
 
+type ProviderOrderDetail struct {
+	OrderID     string
+	Status      string
+	AWB         string
+	CourierName string
+}
+
 type TrackingSnapshot struct {
 	CurrentStatus        string
 	StatusTime           time.Time
@@ -68,19 +76,21 @@ type TrackingSnapshot struct {
 
 // ShipmentRequest contains everything needed to push an order to a courier.
 type ShipmentRequest struct {
-	OrderNumber    string
-	OrderDate      time.Time
-	PaymentType    string // "PREPAID" or "COD"
-	CODAmountPaise int    // COD amount in paise (converted to rupees at boundary)
-	CustomerName   string
-	CustomerPhone  string
-	CustomerEmail  string
-	Address        models.Address
-	Items          []models.OrderItem
-	WeightGrams    int
-	LengthCM       int
-	WidthCM        int
-	HeightCM       int
+	OrderNumber       string
+	OrderDate         time.Time
+	PaymentType       string // "PREPAID" or "COD"
+	CODAmountPaise    int    // COD amount in paise (converted to rupees at boundary)
+	CustomerName      string
+	CustomerPhone     string
+	CustomerEmail     string
+	Address           models.Address
+	Items             []models.OrderItem
+	ShippingCostPaise int
+	DiscountPaise     int
+	WeightGrams       int
+	LengthCM          int
+	WidthCM           int
+	HeightCM          int
 }
 
 // ShipmentResult is the response from creating a shipment.
@@ -279,13 +289,27 @@ func (p *shipmozoProvider) CheckServiceability(ctx context.Context, req RateRequ
 // courier, create an AWB, charge shipping, or schedule pickup.
 func (p *shipmozoProvider) PushOrder(ctx context.Context, req ShipmentRequest) (ShipmentResult, error) {
 	items := make([]map[string]interface{}, 0, len(req.Items))
-	for _, it := range req.Items {
+	merchandiseTotal := 0
+	for _, item := range req.Items {
+		merchandiseTotal += item.Price * item.Quantity
+	}
+	allocatedDiscount := 0
+	for index, it := range req.Items {
+		lineDiscount := 0
+		if req.DiscountPaise > 0 && merchandiseTotal > 0 {
+			lineDiscount = req.DiscountPaise * (it.Price * it.Quantity) / merchandiseTotal
+			if index == len(req.Items)-1 {
+				lineDiscount = req.DiscountPaise - allocatedDiscount
+			}
+			allocatedDiscount += lineDiscount
+		}
 		items = append(items, map[string]interface{}{
 			"name":       it.Name,
 			"sku_number": it.SKU,
 			"quantity":   it.Quantity,
-			"unit_price": float64(it.Price) / 100.0, // paise -> rupees at boundary
-			"discount":   0,
+			"unit_price": float64(it.Price) / 100.0,
+			"discount":   float64(lineDiscount) / 100.0,
+			"hsn":        it.HSNCode,
 		})
 	}
 
@@ -307,7 +331,7 @@ func (p *shipmozoProvider) PushOrder(ctx context.Context, req ShipmentRequest) (
 		"product_detail":             items,
 		"payment_type":               req.PaymentType,
 		"cod_amount":                 codAmount,
-		"shipping_charges":           0,
+		"shipping_charges":           float64(req.ShippingCostPaise) / 100.0,
 		"weight":                     req.WeightGrams, // spec: weight in GRAM
 		"length":                     req.LengthCM,
 		"width":                      req.WidthCM,
@@ -358,6 +382,72 @@ func (p *shipmozoProvider) CreateShipment(ctx context.Context, req ShipmentReque
 		result.LabelURL = p.baseURL + "/get-order-label/" + url.PathEscape(awb)
 	}
 	return result, nil
+}
+
+func (p *shipmozoProvider) GetOrderDetail(ctx context.Context, orderID string) (ProviderOrderDetail, error) {
+	data, err := p.doRequest(ctx, "GET", "/get-order-detail/"+url.PathEscape(orderID), nil)
+	if err != nil {
+		return ProviderOrderDetail{}, err
+	}
+	if err := envelopeError(data); err != nil {
+		return ProviderOrderDetail{}, err
+	}
+	var root map[string]interface{}
+	if err := json.Unmarshal(data, &root); err != nil {
+		return ProviderOrderDetail{}, err
+	}
+	var orderMap map[string]interface{}
+	switch payload := root["data"].(type) {
+	case []interface{}:
+		if len(payload) > 0 {
+			orderMap, _ = payload[0].(map[string]interface{})
+		}
+	case map[string]interface{}:
+		orderMap = payload
+	}
+	if orderMap == nil {
+		return ProviderOrderDetail{}, fmt.Errorf("shipmozo order detail is empty")
+	}
+	detail := ProviderOrderDetail{
+		OrderID:     recursiveString(orderMap, "order_id", "reference_id"),
+		Status:      recursiveString(orderMap, "order_status", "shipment_status", "current_status", "status"),
+		AWB:         recursiveString(orderMap, "awb_number", "awb", "waybill"),
+		CourierName: recursiveString(orderMap, "courier_company", "courier_company_service", "courier_name", "courier"),
+	}
+	if detail.OrderID == "" {
+		detail.OrderID = orderID
+	}
+	return detail, nil
+}
+
+func recursiveString(value interface{}, keys ...string) string {
+	switch typed := value.(type) {
+	case map[string]interface{}:
+		for _, key := range keys {
+			if raw, ok := typed[key]; ok {
+				switch v := raw.(type) {
+				case string:
+					if strings.TrimSpace(v) != "" {
+						return v
+					}
+				case float64:
+					return fmt.Sprintf("%.0f", v)
+				}
+			}
+		}
+		for _, nested := range typed {
+			if found := recursiveString(nested, keys...); found != "" {
+				return found
+			}
+		}
+	case []interface{}:
+		for _, nested := range typed {
+			if found := recursiveString(nested, keys...); found != "" {
+				return found
+			}
+		}
+	}
+	return ""
 }
 
 // Track — GET /track-order?awb_number=...
@@ -476,6 +566,10 @@ func (p *mockProvider) CreateShipment(_ context.Context, req ShipmentRequest) (S
 		TrackingURL: fmt.Sprintf("https://track.example.com/%s", awb),
 		LabelURL:    fmt.Sprintf("https://labels.example.com/%s.pdf", awb),
 	}, nil
+}
+
+func (p *mockProvider) GetOrderDetail(_ context.Context, orderID string) (ProviderOrderDetail, error) {
+	return ProviderOrderDetail{OrderID: orderID, Status: "NEW"}, nil
 }
 
 func (p *mockProvider) Track(_ context.Context, awb string) (TrackingSnapshot, error) {

@@ -52,16 +52,18 @@ func TestShipmozoCreateShipment_TwoStepFlow(t *testing.T) {
 
 	p := testProvider(srv.URL)
 	res, err := p.CreateShipment(context.Background(), ShipmentRequest{
-		OrderNumber:    "ORD-1",
-		OrderDate:      time.Date(2026, 8, 30, 0, 0, 0, 0, time.UTC),
-		PaymentType:    "COD",
-		CODAmountPaise: 119920, // ₹1199.20
-		CustomerName:   "Ravi",
-		CustomerPhone:  "9876543210",
-		Address:        models.Address{Line1: "1 Test Rd", City: "Mumbai", State: "MH", Pincode: "400002"},
-		Items:          []models.OrderItem{{Name: "Bulb", SKU: "SKU1", Price: 14900, Quantity: 2}},
-		WeightGrams:    500,
-		LengthCM:       30, WidthCM: 25, HeightCM: 5,
+		OrderNumber:       "ORD-1",
+		OrderDate:         time.Date(2026, 8, 30, 0, 0, 0, 0, time.UTC),
+		PaymentType:       "COD",
+		CODAmountPaise:    119920, // ₹1199.20
+		CustomerName:      "Ravi",
+		CustomerPhone:     "9876543210",
+		Address:           models.Address{Line1: "1 Test Rd", City: "Mumbai", State: "MH", Pincode: "400002"},
+		Items:             []models.OrderItem{{Name: "Bulb", SKU: "SKU1", Price: 14900, Quantity: 2, HSNCode: "9405"}},
+		ShippingCostPaise: 4900,
+		DiscountPaise:     2000,
+		WeightGrams:       500,
+		LengthCM:          30, WidthCM: 25, HeightCM: 5,
 	})
 	if err != nil {
 		t.Fatalf("CreateShipment: %v", err)
@@ -85,8 +87,11 @@ func TestShipmozoCreateShipment_TwoStepFlow(t *testing.T) {
 	}
 	items := pushBody["product_detail"].([]interface{})
 	item0 := items[0].(map[string]interface{})
-	if item0["sku_number"] != "SKU1" || item0["unit_price"].(float64) != 149.00 {
+	if item0["sku_number"] != "SKU1" || item0["unit_price"].(float64) != 149.00 || item0["discount"].(float64) != 20.00 || item0["hsn"] != "9405" {
 		t.Errorf("product_detail[0] = %v", item0)
+	}
+	if pushBody["shipping_charges"].(float64) != 49.00 {
+		t.Errorf("shipping_charges = %v, want 49.00", pushBody["shipping_charges"])
 	}
 	// Assign must reference the provider-side id from push response.
 	if assignBody["order_id"] != "SMZ-777" {
@@ -177,5 +182,22 @@ func TestShipmozoEnvelopeRejection(t *testing.T) {
 	_, err := testProvider(srv.URL).CreateShipment(context.Background(), ShipmentRequest{OrderNumber: "ORD-3", OrderDate: time.Now()})
 	if err == nil || !strings.Contains(err.Error(), "under verification") {
 		t.Fatalf("expected envelope rejection surfaced, got: %v", err)
+	}
+}
+
+func TestShipmozoGetOrderDetailFindsManualAssignment(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/get-order-detail/provider-1" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		w.Write([]byte(`{"result":"1","message":"Success","data":[{"order_id":"provider-1","order_status":"ASSIGNED","shipping_details":[{"awb_number":"AWB123","courier_company":"Delhivery"}]}]}`))
+	}))
+	defer srv.Close()
+	detail, err := testProvider(srv.URL).GetOrderDetail(context.Background(), "provider-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.OrderID != "provider-1" || detail.Status != "ASSIGNED" || detail.AWB != "AWB123" || detail.CourierName != "Delhivery" {
+		t.Fatalf("unexpected detail: %+v", detail)
 	}
 }

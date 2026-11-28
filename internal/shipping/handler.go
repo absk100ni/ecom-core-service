@@ -188,7 +188,8 @@ func (h *Handler) CreateShipment(c *gin.Context) {
 	request := ShipmentRequest{
 		OrderNumber: order.OrderNumber, OrderDate: order.CreatedAt, PaymentType: paymentType, CODAmountPaise: codAmount,
 		CustomerName: order.ShippingAddress.Name, CustomerPhone: order.ShippingAddress.Phone, Address: order.ShippingAddress,
-		Items: order.Items, WeightGrams: weightGrams, LengthCM: lengthCM, WidthCM: widthCM, HeightCM: heightCM,
+		Items: order.Items, ShippingCostPaise: order.ShippingCost, DiscountPaise: order.Discount,
+		WeightGrams: weightGrams, LengthCM: lengthCM, WidthCM: widthCM, HeightCM: heightCM,
 	}
 	pushOnly := c.Query("push_only") == "true"
 	var result ShipmentResult

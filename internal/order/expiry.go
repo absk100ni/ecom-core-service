@@ -2,6 +2,9 @@ package order
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"ecom-core-service/internal/config"
@@ -134,23 +137,112 @@ func ExpireOrder(ctx context.Context, db *mongo.Database, order *models.Order) b
 	return true
 }
 
-// ReleaseStock restores stock for an order's items. Idempotent via stock_released flag.
+func stockReleaseFilter(item models.OrderItem) bson.M {
+	filter := bson.M{"_id": item.ProductID}
+	if item.VariantID != "" {
+		filter["variants"] = bson.M{"$elemMatch": bson.M{"id": item.VariantID}}
+	}
+	return filter
+}
+
+var errStockAlreadyReleased = errors.New("stock already released")
+
+// ReleaseStock restores all order lines atomically when transactions are
+// available. The order flag and inventory increments commit together, so a
+// transient product write cannot silently strand inventory behind a true flag.
 func ReleaseStock(ctx context.Context, db *mongo.Database, order *models.Order) {
+	err := releaseStockTransaction(ctx, db, order)
+	if err != nil && transactionUnavailable(err) {
+		err = releaseStockCompensating(ctx, db, order)
+	}
+	if err != nil {
+		_, _ = db.Collection("orders").UpdateOne(context.Background(), bson.M{"_id": order.ID}, bson.M{"$set": bson.M{
+			"stock_release_reconciliation_required": true,
+			"stock_release_error":                   err.Error(),
+			"updated_at":                            time.Now(),
+		}})
+		log.Error("RELEASE_STOCK", "Stock restoration requires reconciliation", "order_id", order.ID, "err", err)
+	}
+}
+
+func releaseStockTransaction(ctx context.Context, db *mongo.Database, order *models.Order) error {
+	session, err := db.Client().StartSession()
+	if err != nil {
+		return err
+	}
+	defer session.EndSession(ctx)
+	_, err = session.WithTransaction(ctx, func(sc mongo.SessionContext) (interface{}, error) {
+		res, updateErr := db.Collection("orders").UpdateOne(sc,
+			bson.M{"_id": order.ID, "stock_released": bson.M{"$ne": true}},
+			bson.M{"$set": bson.M{"stock_released": true, "updated_at": time.Now()}, "$unset": bson.M{"stock_release_reconciliation_required": "", "stock_release_error": ""}},
+		)
+		if updateErr != nil {
+			return nil, updateErr
+		}
+		if res.MatchedCount == 0 {
+			return nil, errStockAlreadyReleased
+		}
+		for _, item := range order.Items {
+			result, itemErr := db.Collection("products").UpdateOne(sc,
+				stockReleaseFilter(item), bson.M{"$inc": stockIncrement(item, item.Quantity)}, stockArrayFilters(item))
+			if itemErr != nil {
+				return nil, itemErr
+			}
+			if result.MatchedCount == 0 {
+				return nil, fmt.Errorf("product %s was not found while restoring stock", item.ProductID)
+			}
+		}
+		return nil, nil
+	})
+	if errors.Is(err, errStockAlreadyReleased) {
+		return nil
+	}
+	return err
+}
+
+func transactionUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "transaction numbers are only allowed") ||
+		strings.Contains(message, "does not support transactions") ||
+		strings.Contains(message, "replica set")
+}
+
+func releaseStockCompensating(ctx context.Context, db *mongo.Database, order *models.Order) error {
 	res, err := db.Collection("orders").UpdateOne(ctx,
 		bson.M{"_id": order.ID, "stock_released": bson.M{"$ne": true}},
-		bson.M{"$set": bson.M{"stock_released": true}},
+		bson.M{"$set": bson.M{"stock_released": true, "updated_at": time.Now()}},
 	)
 	if err != nil || res.MatchedCount == 0 {
-		return // already released
+		return err
 	}
-
+	restored := make([]models.OrderItem, 0, len(order.Items))
 	for _, item := range order.Items {
-		db.Collection("products").UpdateOne(ctx,
-			bson.M{"_id": item.ProductID},
-			bson.M{"$inc": stockIncrement(item, item.Quantity)},
-			stockArrayFilters(item),
-		)
+		result, itemErr := db.Collection("products").UpdateOne(ctx,
+			stockReleaseFilter(item), bson.M{"$inc": stockIncrement(item, item.Quantity)}, stockArrayFilters(item))
+		if itemErr != nil || result.MatchedCount == 0 {
+			rollbackFailed := false
+			for _, done := range restored {
+				rollback, rollbackErr := db.Collection("products").UpdateOne(ctx, stockReleaseFilter(done), bson.M{"$inc": stockIncrement(done, -done.Quantity)}, stockArrayFilters(done))
+				if rollbackErr != nil || rollback.MatchedCount == 0 {
+					rollbackFailed = true
+				}
+			}
+			if !rollbackFailed {
+				_, _ = db.Collection("orders").UpdateOne(ctx, bson.M{"_id": order.ID}, bson.M{"$set": bson.M{"stock_released": false}})
+			} else {
+				return fmt.Errorf("stock restoration partially applied and rollback failed")
+			}
+			if itemErr != nil {
+				return itemErr
+			}
+			return fmt.Errorf("product %s was not found while restoring stock", item.ProductID)
+		}
+		restored = append(restored, item)
 	}
+	return nil
 }
 
 // ReleaseCoupon decrements coupon usage for an order. Idempotent via coupon_released flag.

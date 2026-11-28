@@ -3,6 +3,7 @@ package invoice
 import (
 	"context"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -261,5 +262,32 @@ func TestConcurrentInvoiceAssignmentUsesOneNumber(t *testing.T) {
 	}
 	if stored["invoice_number"] != winner {
 		t.Fatalf("stored invoice = %v, winner = %s", stored["invoice_number"], winner)
+	}
+}
+
+func TestInvoiceHTMLEscapesCustomerAndCatalogContent(t *testing.T) {
+	handler := &Handler{cfg: &config.Config{BusinessLegalName: "Seller", BusinessAddress: "Address", BusinessGSTIN: "GST", BusinessState: "Delhi", BusinessStateCode: "07"}}
+	now := time.Now()
+	order := &models.Order{
+		OrderNumber: "ORD-1", InvoiceNumber: "INV-1", InvoiceDate: &now,
+		ShippingAddress: models.Address{Name: `<script>alert(1)</script>`, Line1: `<img src=x onerror=alert(2)>`, City: "Delhi", State: "Delhi", Pincode: "110001", Phone: "9999999999"},
+	}
+	html := handler.renderInvoiceHTML(order, []InvoiceLine{{Description: `<svg onload=alert(3)>`, HSN: "9405", Qty: 1, UnitPrice: 11800, TaxableValue: 10000, GSTRate: 18, GSTAmount: 1800, LineTotal: 11800}}, true)
+	for _, unsafe := range []string{"<script>alert(1)</script>", "<img src=x onerror=alert(2)>", "<svg onload=alert(3)>"} {
+		if strings.Contains(html, unsafe) {
+			t.Fatalf("invoice contains unescaped HTML %q", unsafe)
+		}
+	}
+}
+
+func TestInvoiceUsesOrderTaxSnapshotAfterCatalogChanges(t *testing.T) {
+	handler := &Handler{cfg: &config.Config{}}
+	order := &models.Order{Subtotal: 11800, Total: 11800, Items: []models.OrderItem{{ProductID: "p1", Name: "Light", Price: 11800, Quantity: 1, GSTPercent: 18, HSNCode: "9405"}}}
+	lines, err := handler.computeInvoiceLines(order, map[string]*models.Product{"p1": {ID: "p1", GSTPercent: 5, HSNCode: "changed"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lines[0].GSTRate != 18 || lines[0].HSN != "9405" {
+		t.Fatalf("invoice used mutable catalog tax data: %+v", lines[0])
 	}
 }

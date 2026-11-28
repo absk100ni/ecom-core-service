@@ -57,7 +57,7 @@ func SendNotification(nType, recipient string, metadata map[string]string, prior
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode < 300 {
-			log.Info("SendNotification", "Notification sent", "type", nType, "recipient", recipient)
+			log.Info("SendNotification", "Notification sent", "type", nType)
 		}
 	}()
 }
@@ -69,19 +69,19 @@ func SendNotification(nType, recipient string, metadata map[string]string, prior
 func SendOrderSMS(phone, message string) {
 	go func() {
 		if smsMode == "mock" || msg91AuthKey == "" {
-			log.Info("SendOrderSMS", "Mock SMS sent", "phone", phone, "message", message)
+			log.Info("SendOrderSMS", "Mock SMS suppressed")
 			return
 		}
 
 		// MSG91 Flow API for transactional SMS
 		err := sendViaMSG91(phone, message)
 		if err != nil {
-			log.Error("SendOrderSMS", "MSG91 SMS failed, trying notification service fallback", "phone", phone, "err", err.Error())
+			log.Error("SendOrderSMS", "MSG91 SMS failed, trying notification service fallback", "err", err.Error())
 			// Fallback to notification service
 			SendSMS(phone, message, "HIGH")
 			return
 		}
-		log.Info("SendOrderSMS", "SMS sent via MSG91", "phone", phone)
+		log.Info("SendOrderSMS", "SMS sent via MSG91")
 	}()
 }
 

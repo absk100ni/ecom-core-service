@@ -55,6 +55,10 @@ func (h *Handler) UpdateProfile(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid data"})
 		return
 	}
+	if req.Email != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Email is verified and managed by Google; it cannot be changed here"})
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -62,9 +66,6 @@ func (h *Handler) UpdateProfile(c *gin.Context) {
 	set := bson.M{"updated_at": time.Now()}
 	if req.Name != "" {
 		set["name"] = req.Name
-	}
-	if req.Email != "" {
-		set["email"] = req.Email
 	}
 
 	result, err := h.db.Collection("users").UpdateOne(ctx, bson.M{"_id": userID}, bson.M{"$set": set})

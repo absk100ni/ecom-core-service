@@ -89,6 +89,7 @@
 - `OPS_SHIPMENT_MISSING`: confirmed order has no shipment after the configured threshold.
 - `OPS_SHIPMENT_AWB_MISSING`: shipment exists without an AWB.
 - `OPS_SHIPMENT_CANCELLATION_MISMATCH`: local cancellation was blocked until Shipmozo cancellation is confirmed.
+- `OPS_DELIVERY_EXCEPTION`: NDR or return-to-origin status requires an operational decision; do not refund or restock before the parcel outcome is confirmed.
 - `OPS_REFUND_PENDING_STALE`: refund needs provider comparison.
 - `OPS_STOCK_ROLLBACK_INCOMPLETE`: cancelled/expired order needs inventory investigation.
 

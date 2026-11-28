@@ -104,6 +104,17 @@ func genOrderNumber() string {
 	return fmt.Sprintf("ORD-%d%04d", time.Now().Unix()%100000, rand.Intn(10000))
 }
 
+func orderIdempotencyOwner(userID string, isGuest bool, phone string) string {
+	if isGuest {
+		return "guest:" + phone
+	}
+	return "user:" + userID
+}
+
+func validIdempotencyKey(key string) bool {
+	return len(key) >= 16 && len(key) <= 128
+}
+
 func (h *Handler) Create(c *gin.Context) {
 	userID := c.GetString("user_id")
 	var req struct {
@@ -154,8 +165,8 @@ func (h *Handler) Create(c *gin.Context) {
 	}
 
 	idempotencyKey := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
-	if idempotencyKey == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Idempotency-Key header is required"})
+	if !validIdempotencyKey(idempotencyKey) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Idempotency-Key must be 16-128 characters"})
 		return
 	}
 	order, stockErr, err := h.placeOrder(ctx, userID, cart.Items, req.ShippingAddress, req.CouponCode, req.Notes, paymentPlan, false, idempotencyKey)
@@ -182,9 +193,6 @@ func (h *Handler) Create(c *gin.Context) {
 
 	log.Info("CREATE", "Order placed successfully", "order_id", order.ID, "order_number", order.OrderNumber, "user_id", userID, "total", order.Total, "items_count", len(order.Items))
 
-	// Send order confirmation SMS via MSG91
-	go utils.SendOrderConfirmationSMS(req.ShippingAddress.Phone, order.OrderNumber, order.Total)
-
 	c.JSON(http.StatusCreated, order)
 }
 
@@ -195,15 +203,39 @@ func (h *Handler) PlaceOrder(ctx context.Context, userID string, cartItems []mod
 	return h.placeOrder(ctx, userID, cartItems, addr, couponCode, notes, paymentPlan, isGuest, idempotencyKey)
 }
 
+func (h *Handler) findIdempotentOrder(ctx context.Context, key, owner, userID string, isGuest bool, phone string) (*models.Order, bool) {
+	if key == "" {
+		return nil, false
+	}
+	var existing models.Order
+	if h.db.Collection("orders").FindOne(ctx, bson.M{"idempotency_key": key, "idempotency_owner": owner}).Decode(&existing) == nil {
+		return &existing, true
+	}
+	// One-time compatibility for orders created before owner-scoped keys. Never
+	// return a legacy order until its authenticated/guest ownership matches.
+	legacyFilter := bson.M{"idempotency_key": key, "$or": []bson.M{{"idempotency_owner": bson.M{"$exists": false}}, {"idempotency_owner": ""}}}
+	if h.db.Collection("orders").FindOne(ctx, legacyFilter).Decode(&existing) != nil {
+		return nil, false
+	}
+	owned := (!isGuest && !existing.IsGuest && existing.UserID == userID) ||
+		(isGuest && existing.IsGuest && existing.ShippingAddress.Phone == phone)
+	if !owned {
+		return nil, false
+	}
+	_, _ = h.db.Collection("orders").UpdateOne(ctx, bson.M{"_id": existing.ID, "$or": []bson.M{{"idempotency_owner": bson.M{"$exists": false}}, {"idempotency_owner": ""}}}, bson.M{"$set": bson.M{"idempotency_owner": owner}})
+	existing.IdempotencyOwner = owner
+	return &existing, true
+}
+
 // placeOrder runs the checkout writes (stock decrement, coupon, order insert, cart clear)
 // atomically. On a replica set it uses a real multi-document transaction — any failure
 // aborts and rolls back everything. On standalone MongoDB it falls back to the original
 // best-effort manual compensating rollback. Returns (order, stockDetails, err): stockDetails
 // is non-nil only for an out-of-stock condition (client 400), err for any other failure.
 func (h *Handler) placeOrder(ctx context.Context, userID string, cartItems []models.CartItem, addr models.Address, couponCode, notes, paymentPlan string, isGuest bool, idempotencyKey string) (*models.Order, []string, error) {
-	var existing models.Order
-	if idempotencyKey != "" && h.db.Collection("orders").FindOne(ctx, bson.M{"idempotency_key": idempotencyKey}).Decode(&existing) == nil {
-		return &existing, nil, nil
+	owner := orderIdempotencyOwner(userID, isGuest, addr.Phone)
+	if existing, ok := h.findIdempotentOrder(ctx, idempotencyKey, owner, userID, isGuest, addr.Phone); ok {
+		return existing, nil, nil
 	}
 	var created *models.Order
 	var stock []string
@@ -213,8 +245,10 @@ func (h *Handler) placeOrder(ctx context.Context, userID string, cartItems []mod
 	} else {
 		created, stock, err = h.placeOrderManual(ctx, userID, cartItems, addr, couponCode, notes, paymentPlan, isGuest, idempotencyKey)
 	}
-	if err != nil && idempotencyKey != "" && h.db.Collection("orders").FindOne(ctx, bson.M{"idempotency_key": idempotencyKey}).Decode(&existing) == nil {
-		return &existing, nil, nil
+	if err != nil {
+		if existing, ok := h.findIdempotentOrder(ctx, idempotencyKey, owner, userID, isGuest, addr.Phone); ok {
+			return existing, nil, nil
+		}
 	}
 	return created, stock, err
 }
@@ -283,6 +317,7 @@ func (h *Handler) buildOrder(ctx context.Context, userID string, cartItems []mod
 			Name: product.Name, SKU: product.SKU, Price: unitPrice,
 			Quantity: ci.Quantity, Image: product.Thumbnail, Weight: product.Weight,
 			LengthCM: product.LengthCM, WidthCM: product.WidthCM, HeightCM: product.HeightCM,
+			GSTPercent: product.GSTPercent, HSNCode: product.HSNCode,
 		})
 		if ci.Price > 0 && ci.Price != unitPrice {
 			return nil, items, nil, fmt.Errorf("%w: %s", ErrPriceChanged, product.Name)
@@ -313,6 +348,9 @@ func (h *Handler) buildOrder(ctx context.Context, userID string, cartItems []mod
 				}
 				if coupon.MaxDiscount > 0 && discount > coupon.MaxDiscount {
 					discount = coupon.MaxDiscount
+				}
+				if discount > subtotal {
+					discount = subtotal
 				}
 			} else {
 				discount = coupon.Value
@@ -368,7 +406,8 @@ func (h *Handler) buildOrder(ctx context.Context, userID string, cartItems []mod
 
 	order = &models.Order{
 		ID: uuid.New().String(), UserID: userID, OrderNumber: genOrderNumber(), IdempotencyKey: idempotencyKey,
-		Items: items, Subtotal: subtotal, ShippingCost: shippingCost, Discount: discount,
+		IdempotencyOwner: orderIdempotencyOwner(userID, isGuest, addr.Phone),
+		Items:            items, Subtotal: subtotal, ShippingCost: shippingCost, Discount: discount,
 		Total: total, PaymentPlan: paymentPlan, AdvanceAmount: advanceAmount, CODAmount: codAmount,
 		CouponCode: couponCode, CouponUsed: couponUsed, Status: "placed", PaymentStatus: "pending",
 		ShippingAddress: addr, Notes: notes, IsGuest: isGuest,

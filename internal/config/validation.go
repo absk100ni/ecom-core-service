@@ -18,12 +18,15 @@ func ProductionChecks(c *Config) []Check {
 	checks := []Check{
 		{Name: "bind_host", Required: true, Ready: c.BindHostSet && c.BindHost != "", Detail: "BIND_HOST must be explicitly configured"},
 		{Name: "jwt_secret", Required: true, Ready: c.JWTSecret != "" && c.JWTSecret != "dev-secret-key", Detail: "JWT_SECRET must be non-default"},
-		{Name: "guest_token_secret", Required: true, Ready: c.GuestTokenSecret != "" && c.GuestTokenSecret != "dev-guest-secret" && c.GuestTokenSecret != "dev-secret-key", Detail: "GUEST_TOKEN_SECRET must be non-default"},
+		{Name: "guest_token_secret", Required: true, Ready: c.GuestTokenSecret != "" && c.GuestTokenSecret != "dev-guest-secret" && c.GuestTokenSecret != "dev-secret-key" && c.GuestTokenSecret != c.JWTSecret, Detail: "GUEST_TOKEN_SECRET must be non-default and distinct from JWT_SECRET"},
+		{Name: "google_auth", Required: true, Ready: c.GoogleClientID != "", Detail: "GOOGLE_CLIENT_ID is required for Google-only production login"},
 		{Name: "cors", Required: true, Ready: explicitHTTPSOrigins(c.CORSOrigins), Detail: "CORS_ORIGINS must list explicit HTTPS origins"},
 		{Name: "checkout_control", Required: true, Ready: c.CheckoutEnabledSet, Detail: "CHECKOUT_ENABLED must be explicitly configured in production"},
 		{Name: "shipping", Required: true, Ready: c.ShipmozoPublicKey != "" && c.ShipmozoPrivateKey != "" && c.ShipmozoWarehouseID != "", Detail: "Shipmozo credentials and warehouse are required; tracking uses authenticated polling"},
 		{Name: "storage", Required: true, Ready: c.S3Bucket != "" && c.S3Region != "" && c.S3PublicBaseURL != "", Detail: "S3 bucket, region and controlled public CDN origin are required"},
 		{Name: "invoice_identity", Required: true, Ready: c.BusinessLegalName != "" && c.BusinessAddress != "" && c.BusinessGSTIN != "" && c.BusinessState != "" && c.BusinessStateCode != "", Detail: "Business identity and GST fields are required"},
+		{Name: "shipping_tax", Required: true, Ready: c.ShippingGSTPercent > 0 && c.ShippingGSTPercent <= 100 && c.ShippingHSNCode != "", Detail: "SHIPPING_GST_PERCENT and SHIPPING_HSN_CODE are required for tax invoices"},
+		{Name: "store_identity", Required: true, Ready: c.StoreName != "" && c.StoreName != "ElectroMart" && strings.HasPrefix(c.StoreURL, "https://") && c.StoreURL != "https://electromart.in", Detail: "STORE_NAME and an explicit HTTPS STORE_URL are required"},
 		{Name: "redis", Required: false, Ready: c.RedisAddr != "", Detail: "Redis is optional; the service falls back to process-local controls"},
 		{Name: "notifications", Required: false, Ready: c.NotificationURL != "" || c.SMTPHost != "" || c.WhatsAppAccessToken != "", Detail: "At least one notification channel is recommended"},
 		{Name: "sentry", Required: false, Ready: c.SentryDSN != "", Detail: "SENTRY_DSN is recommended for production error reporting"},
@@ -35,9 +38,11 @@ func ProductionChecks(c *Config) []Check {
 	case "razorpay":
 		paymentReady = c.RazorpayKeyID != "" && c.RazorpaySecret != "" && c.RazorpayWebhookSecret != ""
 	case "stripe":
-		paymentReady = c.StripeSecretKey != "" && c.StripePublishableKey != "" && c.StripeWebhookSecret != ""
+		paymentReady = false
+		paymentDetail = "Stripe production launch is blocked until every order-retry flow supports Stripe"
 	case "cashfree":
-		paymentReady = c.CashfreeAppID != "" && c.CashfreeSecret != "" && c.CashfreeReturnURL != ""
+		paymentReady = false
+		paymentDetail = "Cashfree production launch is blocked until provider refund support is implemented"
 	default:
 		paymentDetail = "PAYMENT_GATEWAY must be razorpay, stripe, or cashfree"
 	}

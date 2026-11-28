@@ -263,20 +263,28 @@ func (h *Handler) computeInvoiceLines(order *models.Order, prodMap map[string]*m
 	lines := make([]InvoiceLine, 0, len(order.Items)+1)
 	invoiceTotal := 0
 	for i, item := range order.Items {
-		product, ok := prodMap[item.ProductID]
-		if !ok {
-			return nil, fmt.Errorf("tax data is unavailable for product %s", item.ProductID)
+		rate := item.GSTPercent
+		hsn := item.HSNCode
+		if rate <= 0 || hsn == "" {
+			// Backward compatibility for orders created before tax fields were
+			// snapshotted. New orders never depend on mutable catalog tax data.
+			product, ok := prodMap[item.ProductID]
+			if !ok {
+				return nil, fmt.Errorf("tax data is unavailable for product %s", item.ProductID)
+			}
+			rate = product.GSTPercent
+			hsn = product.HSNCode
 		}
-		if product.GSTPercent <= 0 || product.GSTPercent > 100 || product.HSNCode == "" {
+		if rate <= 0 || rate > 100 || hsn == "" {
 			return nil, fmt.Errorf("GST rate and HSN code are required for %s", item.Name)
 		}
 		lineTotal := grossTotals[i] - discounts[i]
-		taxable := GSTInclusiveTaxable(lineTotal, product.GSTPercent)
+		taxable := GSTInclusiveTaxable(lineTotal, rate)
 		gst := lineTotal - taxable
 		lines = append(lines, InvoiceLine{
-			Description: item.Name, HSN: product.HSNCode, Qty: item.Quantity,
+			Description: item.Name, HSN: hsn, Qty: item.Quantity,
 			UnitPrice: item.Price, Discount: discounts[i], TaxableValue: taxable,
-			GSTRate: product.GSTPercent, GSTAmount: gst, LineTotal: lineTotal,
+			GSTRate: rate, GSTAmount: gst, LineTotal: lineTotal,
 		})
 		invoiceTotal += lineTotal
 	}

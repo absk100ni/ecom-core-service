@@ -536,11 +536,6 @@ func (h *Handler) verifyRazorpay(c *gin.Context, ctx context.Context, userID, rz
 		return
 	}
 
-	// P0-3: Reject verify for cancelled/expired orders
-	if rejected := h.rejectIfOrderInvalid(c, ctx, payment.OrderID); rejected {
-		return
-	}
-
 	if h.cfg.RazorpaySecret == "" {
 		// Fail closed in production: skipping signature verification would let
 		// anyone mark orders paid. Dev/mock flows use the mock gateway instead.
@@ -573,16 +568,9 @@ func (h *Handler) verifyRazorpay(c *gin.Context, ctx context.Context, userID, rz
 		return
 	}
 
-	firstTransition := h.markPaymentPaid(ctx, payment.ID, payment.OrderID, rzpPaymentID)
-	log.Info("VERIFY", "Razorpay payment verified", "payment_id", payment.ID, "order_id", payment.OrderID, "first_transition", firstTransition)
-
-	var order models.Order
-	h.db.Collection("orders").FindOne(ctx, bson.M{"_id": payment.OrderID}).Decode(&order)
-	if firstTransition && order.ShippingAddress.Phone != "" {
-		utils.SendPaymentConfirmSMS(order.ShippingAddress.Phone, order.OrderNumber, order.Total)
-	}
-
-	c.JSON(http.StatusOK, gin.H{"message": "Payment verified", "order_id": payment.OrderID, "order_number": order.OrderNumber, "gateway": "razorpay"})
+	h.markPaymentPaid(ctx, payment.ID, payment.OrderID, rzpPaymentID)
+	log.Info("VERIFY", "Razorpay payment verified", "payment_id", payment.ID, "order_id", payment.OrderID)
+	h.writePaymentVerificationOutcome(c, ctx, &payment, "razorpay")
 }
 
 func (h *Handler) verifyCashfree(c *gin.Context, ctx context.Context, userID, orderID string) {
@@ -594,11 +582,6 @@ func (h *Handler) verifyCashfree(c *gin.Context, ctx context.Context, userID, or
 	var payment models.Payment
 	if err := h.db.Collection("payments").FindOne(ctx, bson.M{"order_id": orderID, "user_id": userID}).Decode(&payment); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Payment not found"})
-		return
-	}
-
-	// P0-3: Reject verify for cancelled/expired orders
-	if rejected := h.rejectIfOrderInvalid(c, ctx, payment.OrderID); rejected {
 		return
 	}
 
@@ -617,16 +600,9 @@ func (h *Handler) verifyCashfree(c *gin.Context, ctx context.Context, userID, or
 		return
 	}
 
-	firstTransition := h.markPaymentPaid(ctx, payment.ID, payment.OrderID, "cf_"+orderID)
-	log.Info("VERIFY", "Cashfree payment verified", "payment_id", payment.ID, "order_id", payment.OrderID, "first_transition", firstTransition)
-
-	var order models.Order
-	h.db.Collection("orders").FindOne(ctx, bson.M{"_id": payment.OrderID}).Decode(&order)
-	if firstTransition && order.ShippingAddress.Phone != "" {
-		utils.SendPaymentConfirmSMS(order.ShippingAddress.Phone, order.OrderNumber, order.Total)
-	}
-
-	c.JSON(http.StatusOK, gin.H{"message": "Payment verified", "order_id": payment.OrderID, "order_number": order.OrderNumber, "gateway": "cashfree"})
+	h.markPaymentPaid(ctx, payment.ID, payment.OrderID, "cf_"+orderID)
+	log.Info("VERIFY", "Cashfree payment verified", "payment_id", payment.ID, "order_id", payment.OrderID)
+	h.writePaymentVerificationOutcome(c, ctx, &payment, "cashfree")
 }
 
 // rejectIfOrderInvalid checks if an order is in a terminal state (cancelled/expired)
@@ -644,6 +620,26 @@ func (h *Handler) rejectIfOrderInvalid(c *gin.Context, ctx context.Context, orde
 		return true
 	}
 	return false
+}
+
+func (h *Handler) writePaymentVerificationOutcome(c *gin.Context, ctx context.Context, payment *models.Payment, gateway string) {
+	var order models.Order
+	if err := h.db.Collection("orders").FindOne(ctx, bson.M{"_id": payment.OrderID}).Decode(&order); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Payment was captured but the order could not be loaded", "code": errcodes.EPayVerifyFailed.Code})
+		return
+	}
+	if order.PaymentStatus == "paid" {
+		c.JSON(http.StatusOK, gin.H{"message": "Payment verified", "order_id": payment.OrderID, "order_number": order.OrderNumber, "gateway": gateway})
+		return
+	}
+	if order.PaymentStatus == "refund_pending" || order.PaymentStatus == "refunded" || order.RefundRequestedAmount > 0 {
+		c.JSON(http.StatusConflict, gin.H{
+			"error": "Payment was captured after the order became unavailable. A refund has been initiated or requires reconciliation.",
+			"code":  errcodes.EPayVerifyFailed.Code, "order_id": payment.OrderID,
+		})
+		return
+	}
+	c.JSON(http.StatusConflict, gin.H{"error": "Payment was captured but order reconciliation is still in progress", "code": errcodes.EPayVerifyFailed.Code, "order_id": payment.OrderID})
 }
 
 // refundUnfulfillablePayment claims a captured payment exactly once and either
@@ -808,6 +804,9 @@ func (h *Handler) markPaymentPaid(ctx context.Context, paymentID, orderID, gatew
 			h.db.Collection("carts").UpdateOne(ctx, bson.M{"user_id": order.UserID},
 				bson.M{"$set": bson.M{"items": []models.CartItem{}, "updated_at": now}})
 		}
+		if order.ShippingAddress.Phone != "" {
+			utils.SendPaymentConfirmSMS(order.ShippingAddress.Phone, order.OrderNumber, order.Total)
+		}
 		if h.notifier != nil {
 			// Guests have no user record: pass an empty user — the email channel
 			// skips on empty address, WhatsApp uses order.ShippingAddress.Phone.
@@ -961,7 +960,7 @@ func (h *Handler) stripeWebhook(c *gin.Context, body []byte) {
 			orderID := data.Object.Metadata["order_id"]
 			if orderID != "" {
 				h.db.Collection("payments").UpdateOne(ctx,
-					bson.M{"order_id": orderID, "razorpay_order_id": data.Object.ID},
+					bson.M{"order_id": orderID, "razorpay_order_id": data.Object.ID, "status": "created"},
 					bson.M{"$set": bson.M{"status": "failed", "updated_at": time.Now()}})
 				log.Warn("WEBHOOK", "Stripe payment_intent.payment_failed", "order_id", orderID, "pi_id", data.Object.ID)
 			}
@@ -1094,11 +1093,6 @@ func (h *Handler) verifyStripe(c *gin.Context, ctx context.Context, userID, orde
 		return
 	}
 
-	// P0-3: Reject verify for cancelled/expired orders
-	if rejected := h.rejectIfOrderInvalid(c, ctx, payment.OrderID); rejected {
-		return
-	}
-
 	// Verify the payment_intent_id matches what we stored at create time
 	if payment.RazorpayOrderID != paymentIntentID {
 		log.WarnWithCode("VERIFY", errcodes.EPayVerifyFailed.Code, "Stripe PI mismatch", "stored", payment.RazorpayOrderID, "received", paymentIntentID)
@@ -1129,16 +1123,9 @@ func (h *Handler) verifyStripe(c *gin.Context, ctx context.Context, userID, orde
 		return
 	}
 
-	firstTransition := h.markPaymentPaid(ctx, payment.ID, payment.OrderID, paymentIntentID)
-	log.Info("VERIFY", "Stripe payment verified", "payment_id", payment.ID, "order_id", payment.OrderID, "first_transition", firstTransition)
-
-	var order models.Order
-	h.db.Collection("orders").FindOne(ctx, bson.M{"_id": payment.OrderID}).Decode(&order)
-	if firstTransition && order.ShippingAddress.Phone != "" {
-		utils.SendPaymentConfirmSMS(order.ShippingAddress.Phone, order.OrderNumber, order.Total)
-	}
-
-	c.JSON(http.StatusOK, gin.H{"message": "Payment verified", "order_id": payment.OrderID, "order_number": order.OrderNumber, "gateway": "stripe"})
+	h.markPaymentPaid(ctx, payment.ID, payment.OrderID, paymentIntentID)
+	log.Info("VERIFY", "Stripe payment verified", "payment_id", payment.ID, "order_id", payment.OrderID)
+	h.writePaymentVerificationOutcome(c, ctx, &payment, "stripe")
 }
 
 // ==================== UTILS ====================

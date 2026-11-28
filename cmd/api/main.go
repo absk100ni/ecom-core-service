@@ -121,7 +121,8 @@ func main() {
 	corsConfig := cors.Config{
 		AllowOrigins:     corsOrigins,
 		AllowMethods:     []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization", "X-Request-ID"},
+		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization", "Idempotency-Key", "X-Request-ID"},
+		ExposeHeaders:    []string{"X-Request-ID"},
 		AllowCredentials: true,
 		MaxAge:           12 * time.Hour,
 	}
@@ -129,7 +130,9 @@ func main() {
 		corsConfig.AllowCredentials = false
 	}
 	r.Use(cors.New(corsConfig))
-	r.Use(middleware.RateLimitMiddleware(appCache, 60, time.Minute))
+	r.Use(middleware.MaxRequestBodyBytes(10 << 20))
+	r.Use(middleware.RateLimitMiddlewareExcept(appCache, 60, time.Minute,
+		"/live", "/ready", "/health", "/api/v1/payment/webhook", "/api/v1/shipping/webhook"))
 
 	// Serve local uploads in development
 	if !isProduction {
@@ -196,8 +199,14 @@ func main() {
 	contactH := contact.NewHandler(db, cfg, appCache, notifier)
 	guestH := guest.NewHandler(db, cfg, orderH, paymentH)
 
-	// Seed admin
+	// Seed admin and fail closed if production would start without any operator.
 	adminH.SeedAdmin()
+	if isProduction {
+		adminCount, countErr := db.Collection("admins").CountDocuments(context.Background(), bson.M{})
+		if countErr != nil || adminCount == 0 {
+			log.Fatalf("Production requires at least one admin account: %v", countErr)
+		}
+	}
 
 	// Background maintenance. The operations monitor is read-only for business state.
 	order.StartExpirySweeper(db, cfg)
@@ -206,9 +215,12 @@ func main() {
 	opsService.Start(monitorCtx)
 	shippingH.StartTrackingPoller(monitorCtx)
 
-	featureFlagService := featureflags.New(db)
+	featureFlagService := featureflags.New(db, cfg)
 	if err := featureFlagService.Seed(context.Background()); err != nil {
 		log.Fatalf("Feature flag seed failed: %v", err)
+	}
+	if isProduction && featureFlagService.Enabled(context.Background(), featureflags.GuestCheckoutEnabled) && (cfg.TurnstileSecretKey == "" || cfg.TurnstileBypass) {
+		log.Fatal("Guest checkout cannot be enabled in production without Turnstile and with test bypass disabled")
 	}
 	checkoutGuard := middleware.RequireCheckoutEnabled(cfg.CheckoutEnabled)
 	api := r.Group("/api/v1")
@@ -218,9 +230,9 @@ func main() {
 		api.GET("/checkout/status", func(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{"enabled": cfg.CheckoutEnabled})
 		})
-		api.POST("/auth/send-otp", authH.SendOTP)
-		api.POST("/auth/verify-otp", authH.VerifyOTP)
-		api.POST("/auth/google", authH.GoogleSignIn)
+		api.POST("/auth/send-otp", middleware.RateLimitMiddleware(appCache, 3, 10*time.Minute), featureFlagService.RequireEnabled(featureflags.PhoneLoginEnabled), authH.SendOTP)
+		api.POST("/auth/verify-otp", middleware.RateLimitMiddleware(appCache, 10, 10*time.Minute), featureFlagService.RequireEnabled(featureflags.PhoneLoginEnabled), authH.VerifyOTP)
+		api.POST("/auth/google", middleware.RateLimitMiddleware(appCache, 20, 10*time.Minute), authH.GoogleSignIn)
 
 		api.GET("/products", productH.List)
 		api.GET("/products/:id", productH.Get)
@@ -234,7 +246,7 @@ func main() {
 		api.POST("/contact", contactH.Create)
 
 		// Coupon validation — read-only, safe for guests + authed users
-		api.POST("/coupons/validate", couponH.Validate)
+		api.POST("/coupons/validate", middleware.RateLimitMiddleware(appCache, 20, 10*time.Minute), couponH.Validate)
 
 		// ==================== GUEST CHECKOUT (rate-limited, no auth) ====================
 		guestGroup := api.Group("/guest")
@@ -293,13 +305,13 @@ func main() {
 		protected.PUT("/user/addresses/:addressId/default", userH.SetDefaultAddress)
 
 		// Account linking (Google user attaches phone)
-		protected.POST("/users/me/link-phone", authH.LinkPhone)
-		protected.POST("/users/me/verify-phone", authH.VerifyPhoneLink)
+		protected.POST("/users/me/link-phone", middleware.RateLimitMiddleware(appCache, 3, 10*time.Minute), featureFlagService.RequireEnabled(featureflags.PhoneLoginEnabled), authH.LinkPhone)
+		protected.POST("/users/me/verify-phone", middleware.RateLimitMiddleware(appCache, 10, 10*time.Minute), featureFlagService.RequireEnabled(featureflags.PhoneLoginEnabled), authH.VerifyPhoneLink)
 	}
 
 	// ==================== ADMIN (dedicated auth) ====================
 	// Admin login (public)
-	api.POST("/admin/auth/login", adminH.Login)
+	api.POST("/admin/auth/login", middleware.RateLimitMiddleware(appCache, 5, 15*time.Minute), adminH.Login)
 
 	// Admin routes — require admin JWT with role=admin claim
 	adminGroup := api.Group("/admin")
@@ -363,7 +375,15 @@ func main() {
 		adminGroup.GET("/orders/:id/invoice", invoiceH.AdminGetInvoice)
 	}
 
-	srv := &http.Server{Addr: net.JoinHostPort(cfg.BindHost, cfg.Port), Handler: r, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second}
+	srv := &http.Server{
+		Addr:              net.JoinHostPort(cfg.BindHost, cfg.Port),
+		Handler:           r,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
 
 	go func() {
 		log.Printf("🚀 E-Commerce Core Service v3.0 starting on %s:%s", cfg.BindHost, cfg.Port)
@@ -404,7 +424,6 @@ func ensureIndexes(db *mongo.Database) {
 			SetName("phone_unique_nonempty").
 			SetPartialFilterExpression(bson.M{"phone": bson.M{"$gt": ""}})}},
 		{"users", mongo.IndexModel{Keys: bson.D{{Key: "email", Value: 1}}, Options: options.Index().SetSparse(true)}},
-		{"users", mongo.IndexModel{Keys: bson.D{{Key: "google_sub", Value: 1}}, Options: options.Index().SetSparse(true)}},
 		{"products", mongo.IndexModel{Keys: bson.D{{Key: "slug", Value: 1}}, Options: options.Index().SetUnique(true)}},
 		{"products", mongo.IndexModel{Keys: bson.D{{Key: "category", Value: 1}}}},
 		{"products", mongo.IndexModel{Keys: bson.D{{Key: "is_active", Value: 1}, {Key: "created_at", Value: -1}}}},
@@ -475,11 +494,25 @@ func ensureCriticalIndexes(db *mongo.Database) error {
 		}
 	}
 
+	// Replace indexes whose original shape was unsafe. Old order idempotency was
+	// global rather than owner-scoped; google_sub was non-unique.
+	for _, index := range []struct{ collection, name string }{
+		{"orders", "order_idempotency_unique"},
+		{"users", "google_sub_1"},
+	} {
+		if _, err := db.Collection(index.collection).Indexes().DropOne(ctx, index.name); err != nil &&
+			!strings.Contains(strings.ToLower(err.Error()), "index not found") &&
+			!strings.Contains(strings.ToLower(err.Error()), "ns not found") {
+			return fmt.Errorf("drop legacy index %s: %w", index.name, err)
+		}
+	}
+
 	critical := []struct {
 		collection string
 		model      mongo.IndexModel
 	}{
-		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "idempotency_key", Value: 1}}, Options: options.Index().SetUnique(true).SetName("order_idempotency_unique").SetPartialFilterExpression(bson.M{"idempotency_key": bson.M{"$type": "string", "$gt": ""}})}},
+		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "idempotency_owner", Value: 1}, {Key: "idempotency_key", Value: 1}}, Options: options.Index().SetUnique(true).SetName("order_idempotency_owner_unique").SetPartialFilterExpression(bson.M{"idempotency_owner": bson.M{"$type": "string", "$gt": ""}, "idempotency_key": bson.M{"$type": "string", "$gt": ""}})}},
+		{"users", mongo.IndexModel{Keys: bson.D{{Key: "google_sub", Value: 1}}, Options: options.Index().SetUnique(true).SetName("google_sub_unique_nonempty").SetPartialFilterExpression(bson.M{"google_sub": bson.M{"$type": "string", "$gt": ""}})}},
 		{"return_requests", mongo.IndexModel{Keys: bson.D{{Key: "order_id", Value: 1}}, Options: options.Index().SetUnique(true).SetName("one_open_return_per_order").SetPartialFilterExpression(bson.M{"status": bson.M{"$in": []string{"requested", "approved"}}})}},
 		{"payments", mongo.IndexModel{
 			Keys: bson.D{{Key: "order_id", Value: 1}},

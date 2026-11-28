@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 // GoogleTokenInfo represents the response from Google's tokeninfo endpoint.
@@ -105,41 +107,30 @@ func (h *Handler) GoogleSignIn(c *gin.Context) {
 		}
 	}
 
-	// Find-or-create user: match by google_sub first, then by verified email
+	// Google subject is the only account-linking authority. Profile email is not
+	// an identity proof and must never merge two accounts.
 	var user models.User
 	err := h.db.Collection("users").FindOne(ctx, bson.M{"google_sub": info.Sub}).Decode(&user)
 	if err == mongo.ErrNoDocuments {
-		// Try email match
-		err = h.db.Collection("users").FindOne(ctx, bson.M{"email": info.Email}).Decode(&user)
-		if err == mongo.ErrNoDocuments {
-			// Create new user
-			user = models.User{
-				ID:        uuid.New().String(),
-				Email:     info.Email,
-				Name:      info.Name,
-				Avatar:    info.Picture,
-				GoogleSub: info.Sub,
-				CreatedAt: time.Now(),
-				UpdatedAt: time.Now(),
-			}
-			if _, iErr := h.db.Collection("users").InsertOne(ctx, user); iErr != nil {
-				log.ErrorWithCode("GOOGLE", errcodes.EAuthUserCreateFailed.Code, "Failed to create Google user", "err", iErr)
+		user = models.User{
+			ID:        uuid.New().String(),
+			Email:     info.Email,
+			Name:      info.Name,
+			Avatar:    info.Picture,
+			GoogleSub: info.Sub,
+			CreatedAt: time.Now(),
+			UpdatedAt: time.Now(),
+		}
+		if _, insertErr := h.db.Collection("users").InsertOne(ctx, user); insertErr != nil {
+			if mongo.IsDuplicateKeyError(insertErr) && h.db.Collection("users").FindOne(ctx, bson.M{"google_sub": info.Sub}).Decode(&user) == nil {
+				// A concurrent first login created the same Google account.
+			} else {
+				log.ErrorWithCode("GOOGLE", errcodes.EAuthUserCreateFailed.Code, "Failed to create Google user", "err", insertErr)
 				c.JSON(http.StatusInternalServerError, gin.H{"error": errcodes.EAuthUserCreateFailed.Message})
 				return
 			}
-			log.Info("GOOGLE", "New Google user created", "user_id", user.ID, "email", info.Email)
-		} else if err != nil {
-			log.Error("GOOGLE", "DB lookup failed", "err", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal error"})
-			return
-		} else {
-			// Link google_sub to existing email-matched user
-			h.db.Collection("users").UpdateOne(ctx, bson.M{"_id": user.ID}, bson.M{"$set": bson.M{
-				"google_sub": info.Sub, "avatar": info.Picture, "updated_at": time.Now(),
-			}})
-			user.GoogleSub = info.Sub
-			user.Avatar = info.Picture
 		}
+		log.Info("GOOGLE", "Google user ready", "user_id", user.ID)
 	} else if err != nil {
 		log.Error("GOOGLE", "DB lookup failed", "err", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal error"})
@@ -153,7 +144,7 @@ func (h *Handler) GoogleSignIn(c *gin.Context) {
 		return
 	}
 
-	log.Info("GOOGLE", "Google sign-in successful", "user_id", user.ID, "email", info.Email)
+	log.Info("GOOGLE", "Google sign-in successful", "user_id", user.ID)
 	c.JSON(http.StatusOK, gin.H{"token": token, "user": user})
 }
 
@@ -163,8 +154,12 @@ func (h *Handler) LinkPhone(c *gin.Context) {
 	var req struct {
 		Phone string `json:"phone" binding:"required"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Phone required"})
+	if err := c.ShouldBindJSON(&req); err != nil || !validPhone.MatchString(req.Phone) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Phone must be exactly 10 digits"})
+		return
+	}
+	if h.cfg.Environment == "production" && h.cfg.OTPService == "mock" {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Phone linking is not configured"})
 		return
 	}
 
@@ -175,15 +170,18 @@ func (h *Handler) LinkPhone(c *gin.Context) {
 	var existing models.User
 	err := h.db.Collection("users").FindOne(ctx, bson.M{"phone": req.Phone, "_id": bson.M{"$ne": userID}}).Decode(&existing)
 	if err == nil {
-		log.WarnWithCode("LINK_PHONE", errcodes.EGoogLinkConflict.Code, "Phone already owned", "phone", req.Phone, "user_id", userID)
+		log.WarnWithCode("LINK_PHONE", errcodes.EGoogLinkConflict.Code, "Phone already owned", "user_id", userID)
 		c.JSON(http.StatusConflict, gin.H{"error": errcodes.EGoogLinkConflict.Message, "code": errcodes.EGoogLinkConflict.Code})
 		return
 	}
 
-	// Send OTP via existing flow
-	code := "123456"
-	if h.cfg.OTPService != "mock" {
-		code = fmt.Sprintf("%06d", time.Now().UnixNano()%1000000)
+	code, codeErr := generateOTP()
+	if codeErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate OTP"})
+		return
+	}
+	if h.cfg.OTPService == "mock" {
+		code = "123456"
 	}
 
 	otp := models.OTP{ID: uuid.New().String(), Phone: req.Phone, Code: code, ExpiresAt: time.Now().Add(5 * time.Minute), CreatedAt: time.Now()}
@@ -208,8 +206,12 @@ func (h *Handler) VerifyPhoneLink(c *gin.Context) {
 		Phone string `json:"phone" binding:"required"`
 		OTP   string `json:"otp" binding:"required"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Phone and OTP required"})
+	if err := c.ShouldBindJSON(&req); err != nil || !validPhone.MatchString(req.Phone) || !validOTP.MatchString(req.OTP) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Phone must be 10 digits and OTP must be 6 digits"})
+		return
+	}
+	if h.cfg.Environment == "production" && h.cfg.OTPService == "mock" {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Phone linking is not configured"})
 		return
 	}
 
@@ -218,13 +220,14 @@ func (h *Handler) VerifyPhoneLink(c *gin.Context) {
 
 	// Verify OTP
 	var otp models.OTP
-	err := h.db.Collection("otps").FindOne(ctx, bson.M{"phone": req.Phone, "code": req.OTP, "verified": false}).Decode(&otp)
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid OTP", "code": errcodes.EAuthOTPInvalid.Code})
+	err := h.db.Collection("otps").FindOne(ctx, bson.M{"phone": req.Phone, "verified": false}, options.FindOne().SetSort(bson.D{{Key: "created_at", Value: -1}})).Decode(&otp)
+	if err != nil || time.Now().After(otp.ExpiresAt) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid or expired OTP", "code": errcodes.EAuthOTPInvalid.Code})
 		return
 	}
-	if time.Now().After(otp.ExpiresAt) {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "OTP expired", "code": errcodes.EAuthOTPInvalid.Code})
+	if otp.Attempts >= 5 || subtle.ConstantTimeCompare([]byte(otp.Code), []byte(req.OTP)) != 1 {
+		_, _ = h.db.Collection("otps").UpdateOne(ctx, bson.M{"_id": otp.ID, "verified": false}, bson.M{"$inc": bson.M{"attempts": 1}})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid OTP", "code": errcodes.EAuthOTPInvalid.Code})
 		return
 	}
 
@@ -235,10 +238,18 @@ func (h *Handler) VerifyPhoneLink(c *gin.Context) {
 		return
 	}
 
-	// Link phone
-	h.db.Collection("users").UpdateOne(ctx, bson.M{"_id": userID}, bson.M{"$set": bson.M{"phone": req.Phone, "updated_at": time.Now()}})
-	h.db.Collection("otps").UpdateOne(ctx, bson.M{"_id": otp.ID}, bson.M{"$set": bson.M{"verified": true}})
+	// Link phone; the unique phone index closes the race with another account.
+	result, updateErr := h.db.Collection("users").UpdateOne(ctx, bson.M{"_id": userID}, bson.M{"$set": bson.M{"phone": req.Phone, "updated_at": time.Now()}})
+	if updateErr != nil || result.MatchedCount == 0 {
+		if mongo.IsDuplicateKeyError(updateErr) {
+			c.JSON(http.StatusConflict, gin.H{"error": errcodes.EGoogLinkConflict.Message, "code": errcodes.EGoogLinkConflict.Code})
+		} else {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Phone could not be linked"})
+		}
+		return
+	}
+	_, _ = h.db.Collection("otps").UpdateOne(ctx, bson.M{"_id": otp.ID, "verified": false}, bson.M{"$set": bson.M{"verified": true}})
 
-	log.Info("LINK_PHONE", "Phone linked to account", "user_id", userID, "phone", req.Phone)
+	log.Info("LINK_PHONE", "Phone linked to account", "user_id", userID)
 	c.JSON(http.StatusOK, gin.H{"message": "Phone linked successfully", "phone": req.Phone})
 }

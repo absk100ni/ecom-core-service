@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/rand"
 	"net/http"
 	"regexp"
@@ -999,10 +1000,15 @@ func (h *Handler) BulkUploadCSV(c *gin.Context) {
 	defer cancel()
 
 	created, failed, errors := 0, 0, []string{}
-	for {
-		row, err := reader.Read()
-		if err != nil {
+	for rowNumber := 2; ; rowNumber++ {
+		row, readErr := reader.Read()
+		if readErr == io.EOF {
 			break
+		}
+		if readErr != nil {
+			failed++
+			errors = append(errors, fmt.Sprintf("Row %d: invalid CSV: %v", rowNumber, readErr))
+			continue
 		}
 
 		getVal := func(col string) string {

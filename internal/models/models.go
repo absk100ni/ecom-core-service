@@ -22,6 +22,7 @@ type OTP struct {
 	Code      string    `json:"code" bson:"code"`
 	ExpiresAt time.Time `json:"expires_at" bson:"expires_at"`
 	Verified  bool      `json:"verified" bson:"verified"`
+	Attempts  int       `json:"-" bson:"attempts"`
 	CreatedAt time.Time `json:"created_at" bson:"created_at"`
 }
 
@@ -101,6 +102,7 @@ type Order struct {
 	UserID                    string         `json:"user_id" bson:"user_id"`
 	OrderNumber               string         `json:"order_number" bson:"order_number"`
 	IdempotencyKey            string         `json:"-" bson:"idempotency_key,omitempty"`
+	IdempotencyOwner          string         `json:"-" bson:"idempotency_owner,omitempty"`
 	Items                     []OrderItem    `json:"items" bson:"items"`
 	Subtotal                  int            `json:"subtotal" bson:"subtotal"`
 	ShippingCost              int            `json:"shipping_cost" bson:"shipping_cost"`
@@ -162,6 +164,8 @@ type OrderItem struct {
 	LengthCM     int    `json:"length_cm,omitempty" bson:"length_cm,omitempty"`
 	WidthCM      int    `json:"width_cm,omitempty" bson:"width_cm,omitempty"`
 	HeightCM     int    `json:"height_cm,omitempty" bson:"height_cm,omitempty"`
+	GSTPercent   int    `json:"gst_percent,omitempty" bson:"gst_percent,omitempty"`
+	HSNCode      string `json:"hsn_code,omitempty" bson:"hsn_code,omitempty"`
 }
 
 type Address struct {
@@ -327,6 +331,7 @@ type ReturnRequest struct {
 
 type ReturnItem struct {
 	ProductID string `json:"product_id" bson:"product_id"`
+	VariantID string `json:"variant_id,omitempty" bson:"variant_id,omitempty"`
 	Qty       int    `json:"qty" bson:"qty"`
 	Reason    string `json:"reason" bson:"reason"`
 }

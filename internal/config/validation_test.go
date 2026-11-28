@@ -15,14 +15,30 @@ func TestValidateProductionRejectsUnsafeConfiguration(t *testing.T) {
 	}
 }
 
+func TestValidateProductionRejectsSharedGuestSecretAndUnsupportedGateway(t *testing.T) {
+	cfg := &Config{
+		Environment: "production", BindHost: "0.0.0.0", BindHostSet: true, CheckoutEnabledSet: true,
+		JWTSecret: "same-secret", GuestTokenSecret: "same-secret", GoogleClientID: "google", CORSOrigins: "https://lucubraelec.in",
+		PaymentGateway: "stripe", StripeSecretKey: "set", StripePublishableKey: "set", StripeWebhookSecret: "set",
+		ShipmozoPublicKey: "set", ShipmozoPrivateKey: "set", ShipmozoWarehouseID: "set",
+		S3Bucket: "assets", S3Region: "ap-south-1", S3PublicBaseURL: "https://assets.example.com",
+		BusinessLegalName: "Business", BusinessAddress: "Address", BusinessGSTIN: "06ABCDE1234F1Z5", BusinessState: "Haryana", BusinessStateCode: "06",
+		ShippingGSTPercent: 18, ShippingHSNCode: "996812", StoreName: "LucubraElec", StoreURL: "https://lucubraelec.in",
+	}
+	if err := ValidateProduction(cfg); err == nil {
+		t.Fatal("expected shared guest secret and unsupported launch gateway to fail")
+	}
+}
+
 func TestValidateProductionAcceptsCompleteConfiguration(t *testing.T) {
 	cfg := &Config{
 		Environment: "production", BindHost: "0.0.0.0", BindHostSet: true, CheckoutEnabled: false, CheckoutEnabledSet: true,
-		JWTSecret: "strong-jwt", GuestTokenSecret: "strong-guest", CORSOrigins: "https://lucubraelec.in",
+		JWTSecret: "strong-jwt", GuestTokenSecret: "strong-guest", GoogleClientID: "google-client", CORSOrigins: "https://lucubraelec.in",
 		PaymentGateway: "razorpay", RazorpayKeyID: "configured", RazorpaySecret: "configured", RazorpayWebhookSecret: "configured",
 		ShipmozoPublicKey: "configured", ShipmozoPrivateKey: "configured", ShipmozoWarehouseID: "configured", ShippingWebhookToken: "configured",
 		S3Bucket: "assets", S3Region: "ap-south-1", S3PublicBaseURL: "https://assets.example.com",
 		BusinessLegalName: "Business", BusinessAddress: "Address", BusinessGSTIN: "06ABCDE1234F1Z5", BusinessState: "Haryana", BusinessStateCode: "06",
+		ShippingGSTPercent: 18, ShippingHSNCode: "996812", StoreName: "LucubraElec", StoreURL: "https://lucubraelec.in",
 	}
 	if err := ValidateProduction(cfg); err != nil {
 		t.Fatalf("complete configuration should pass: %v", err)

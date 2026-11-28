@@ -63,7 +63,7 @@ func (h *Handler) SeedAdmin() {
 		log.Error("SEED", "Failed to seed admin", "err", err)
 		return
 	}
-	log.Warn("SEED", "Default admin seeded — CHANGE THE PASSWORD", "email", h.cfg.AdminEmail)
+	log.Warn("SEED", "Default admin seeded — CHANGE THE PASSWORD")
 }
 
 // Login — POST /api/v1/admin/auth/login
@@ -94,13 +94,13 @@ func (h *Handler) Login(c *gin.Context) {
 
 	var admin models.Admin
 	if err := h.db.Collection("admins").FindOne(ctx, bson.M{"email": req.Email}).Decode(&admin); err != nil {
-		log.WarnWithCode("LOGIN", errcodes.EAdmInvalidCreds.Code, "Admin not found", "email", req.Email)
+		log.WarnWithCode("LOGIN", errcodes.EAdmInvalidCreds.Code, "Admin not found")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errcodes.EAdmInvalidCreds.Message, "code": errcodes.EAdmInvalidCreds.Code})
 		return
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(admin.PasswordHash), []byte(req.Password)); err != nil {
-		log.WarnWithCode("LOGIN", errcodes.EAdmInvalidCreds.Code, "Invalid admin password", "email", req.Email)
+		log.WarnWithCode("LOGIN", errcodes.EAdmInvalidCreds.Code, "Invalid admin password")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errcodes.EAdmInvalidCreds.Message, "code": errcodes.EAdmInvalidCreds.Code})
 		return
 	}
@@ -120,7 +120,7 @@ func (h *Handler) Login(c *gin.Context) {
 		return
 	}
 
-	log.Info("LOGIN", "Admin authenticated", "email", admin.Email)
+	log.Info("LOGIN", "Admin authenticated", "admin_id", admin.ID)
 	c.JSON(http.StatusOK, gin.H{
 		"token": token,
 		"admin": gin.H{"email": admin.Email, "name": admin.Name},

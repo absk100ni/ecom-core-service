@@ -243,6 +243,9 @@ func (h *Handler) Validate(c *gin.Context) {
 		if coupon.MaxDiscount > 0 && discount > coupon.MaxDiscount {
 			discount = coupon.MaxDiscount
 		}
+		if discount > req.Subtotal {
+			discount = req.Subtotal
+		}
 	} else {
 		discount = coupon.Value
 		if discount > req.Subtotal {

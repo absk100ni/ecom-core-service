@@ -21,7 +21,6 @@ import (
 	"ecom-core-service/internal/payment"
 	"ecom-core-service/pkg/errcodes"
 	"ecom-core-service/pkg/logger"
-	"ecom-core-service/pkg/utils"
 
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
@@ -119,8 +118,8 @@ func (h *Handler) CreateOrder(c *gin.Context) {
 	}
 
 	idempotencyKey := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
-	if idempotencyKey == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Idempotency-Key header is required"})
+	if len(idempotencyKey) < 16 || len(idempotencyKey) > 128 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Idempotency-Key must be 16-128 characters"})
 		return
 	}
 
@@ -246,10 +245,7 @@ func (h *Handler) CreateOrder(c *gin.Context) {
 	secret := h.tokenSecret()
 	token := GenerateGuestToken(secret, o.ID, addr.Phone)
 
-	log.Info("CREATE", "Guest order placed", "order_id", o.ID, "order_number", o.OrderNumber, "phone", addr.Phone, "total", o.Total)
-
-	// SMS confirmation (async, best-effort)
-	go utils.SendOrderConfirmationSMS(addr.Phone, o.OrderNumber, o.Total)
+	log.Info("CREATE", "Guest order placed", "order_id", o.ID, "order_number", o.OrderNumber, "total", o.Total)
 
 	c.JSON(http.StatusCreated, gin.H{"order": o, "guest_token": token})
 }
