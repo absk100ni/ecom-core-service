@@ -558,7 +558,16 @@ func revenueAnalytics(db *mongo.Database) gin.HandlerFunc {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 
-		thirtyDaysAgo := time.Now().AddDate(0, 0, -30)
+		// The admin revenue page offers 7/30/90 day windows; default and cap keep
+		// the aggregation bounded.
+		days := 30
+		switch c.Query("period") {
+		case "7d":
+			days = 7
+		case "90d":
+			days = 90
+		}
+		thirtyDaysAgo := time.Now().AddDate(0, 0, -days)
 
 		grossCollected := bson.M{"$cond": bson.A{
 			bson.M{"$eq": bson.A{"$payment_plan", "partial"}},
@@ -692,7 +701,7 @@ func revenueAnalytics(db *mongo.Database) gin.HandlerFunc {
 		}
 
 		c.JSON(http.StatusOK, gin.H{
-			"total_revenue": totalRevenue, "total_paid_orders": totalOrders,
+			"total_revenue": totalRevenue, "total_paid_orders": totalOrders, "period_days": days,
 			"total_items_sold": totalItems, "avg_order_value": avgOrderValue,
 			"daily_revenue": dailyArr, "status_breakdown": statusBreakdown,
 			"payment_breakdown": paymentBreakdown, "top_products": topArr,
