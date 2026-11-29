@@ -262,10 +262,16 @@ func (h *Handler) updateOrderFromTracking(ctx context.Context, orderID, status s
 		set["status"] = "out_for_delivery"
 	case "delivered":
 		set["status"] = "delivered"
-		set["delivered_at"] = now
 		var order models.Order
-		if h.db.Collection("orders").FindOne(ctx, bson.M{"_id": orderID}).Decode(&order) == nil && order.CODAmount > 0 {
-			set["cod_collected"] = true
+		if h.db.Collection("orders").FindOne(ctx, bson.M{"_id": orderID}).Decode(&order) == nil {
+			if order.CODAmount > 0 {
+				set["cod_collected"] = true
+			}
+			// The first delivery timestamp anchors the return window; a repeated
+			// delivered event must not extend it.
+			if order.DeliveredAt == nil || order.DeliveredAt.IsZero() {
+				set["delivered_at"] = now
+			}
 		}
 	case "cancelled":
 		// Provider cancellation is a prerequisite for changing the local order to

@@ -221,12 +221,22 @@ func (h *Handler) findIdempotentOrder(ctx context.Context, key, owner, userID st
 		return nil, false
 	}
 	var existing models.Order
-	if h.db.Collection("orders").FindOne(ctx, bson.M{"idempotency_key": key, "idempotency_owner": owner}).Decode(&existing) == nil {
+	// A replay must never hand back a dead order: an expired or abandoned order
+	// released its stock and cannot accept payment, so the retry needs a fresh
+	// order. Any other state (including paid) is returned as-is.
+	liveStatus := bson.M{"$nin": []string{"expired", "abandoned"}}
+	if h.db.Collection("orders").FindOne(ctx, bson.M{"idempotency_key": key, "idempotency_owner": owner, "status": liveStatus}).Decode(&existing) == nil {
 		return &existing, true
 	}
+	// Free the unique (owner, key) slot held by a dead order so the retry can
+	// insert a fresh order under the same key. The original key is kept for audit.
+	_, _ = h.db.Collection("orders").UpdateMany(ctx,
+		bson.M{"idempotency_key": key, "idempotency_owner": owner, "status": bson.M{"$in": []string{"expired", "abandoned"}}},
+		bson.M{"$rename": bson.M{"idempotency_key": "released_idempotency_key"}},
+	)
 	// One-time compatibility for orders created before owner-scoped keys. Never
 	// return a legacy order until its authenticated/guest ownership matches.
-	legacyFilter := bson.M{"idempotency_key": key, "$or": []bson.M{{"idempotency_owner": bson.M{"$exists": false}}, {"idempotency_owner": ""}}}
+	legacyFilter := bson.M{"idempotency_key": key, "status": liveStatus, "$or": []bson.M{{"idempotency_owner": bson.M{"$exists": false}}, {"idempotency_owner": ""}}}
 	if h.db.Collection("orders").FindOne(ctx, legacyFilter).Decode(&existing) != nil {
 		return nil, false
 	}
@@ -281,7 +291,7 @@ func (h *Handler) buildOrder(ctx context.Context, userID string, cartItems []mod
 
 	for _, ci := range cartItems {
 		filter := bson.M{"_id": ci.ProductID, "is_active": true, "stock": bson.M{"$gte": ci.Quantity}}
-		increments := bson.M{"stock": -ci.Quantity}
+		increments := bson.M{"stock": -ci.Quantity, "version": 1}
 		if ci.VariantID != "" {
 			filter["variants"] = bson.M{"$elemMatch": bson.M{"id": ci.VariantID, "stock": bson.M{"$gte": ci.Quantity}}}
 			increments["variants.$.stock"] = -ci.Quantity
@@ -531,8 +541,11 @@ func (h *Handler) placeOrderManual(ctx context.Context, userID string, cartItems
 }
 
 // restoreStock adds back the quantities for a set of order items (compensating rollback).
+// stockIncrement always bumps the product version so an admin edit that read
+// stale stock fails its optimistic check instead of silently overwriting the
+// inventory that orders moved underneath it.
 func stockIncrement(item models.OrderItem, quantity int) bson.M {
-	increments := bson.M{"stock": quantity}
+	increments := bson.M{"stock": quantity, "version": 1}
 	if item.VariantID != "" {
 		increments["variants.$[variant].stock"] = quantity
 	}
@@ -1012,7 +1025,8 @@ func (h *Handler) RefundEligibility(c *gin.Context) {
 	onlineRemaining := maxOnline - order.RefundAmount
 	codRemaining := 0
 	reason := "cancel the order or complete an approved return"
-	eligible := order.Status == "cancelled" || order.Status == "rto_delivered"
+	eligible := order.Status == "cancelled" || order.Status == "rto_delivered" ||
+		((order.Status == "abandoned" || order.Status == "expired") && order.PaymentStatus == "refund_pending")
 	if order.Status == "delivered" || order.Status == "returned" {
 		returnValue, hasReturn, err := h.completedReturnValue(ctx, &order)
 		if err != nil {
@@ -1035,7 +1049,11 @@ func (h *Handler) RefundEligibility(c *gin.Context) {
 			}
 		}
 	}
-	if !eligible || order.CreditNoteReconciliationRequired {
+	refundLocked := order.RefundReconciliationRequired || order.RefundProcessing
+	if refundLocked {
+		reason = "refund outcome pending operator reconciliation"
+	}
+	if !eligible || order.CreditNoteReconciliationRequired || refundLocked {
 		onlineRemaining, codRemaining = 0, 0
 	}
 	if onlineRemaining < 0 {
@@ -1090,7 +1108,10 @@ func (h *Handler) ProcessRefund(c *gin.Context) {
 	}
 	remainingOnline := maxOnlineRefund - order.RefundAmount
 	remainingRefundable := remainingOnline
-	if order.Status != "cancelled" && order.Status != "rto_delivered" {
+	// A dead order (abandoned/expired) that captured a late payment holds money
+	// the customer can never use; it is refundable without a completed return.
+	deadOrderWithCapture := (order.Status == "abandoned" || order.Status == "expired") && order.PaymentStatus == "refund_pending"
+	if order.Status != "cancelled" && order.Status != "rto_delivered" && !deadOrderWithCapture {
 		if order.Status != "delivered" && order.Status != "returned" {
 			c.JSON(http.StatusConflict, gin.H{"error": "Cancel the order before refunding, or complete an approved return after delivery", "code": errcodes.EOrdRefundFailed.Code})
 			return
@@ -1338,6 +1359,123 @@ func (h *Handler) RecordCODRefund(c *gin.Context) {
 	_, _ = h.db.Collection("orders").UpdateOne(context.Background(), bson.M{"_id": id}, bson.M{"$unset": bson.M{"credit_note_reconciliation_required": "", "credit_note_reconciliation_error": "", "credit_note_reconciliation_refund_id": "", "credit_note_reconciliation_amount": ""}})
 	c.Set("audit_provider_reference", reference)
 	c.JSON(http.StatusOK, gin.H{"message": "COD reimbursement recorded", "amount": req.Amount, "reference": reference})
+}
+
+// ReconcileRefund closes an ambiguous provider refund after an operator has
+// checked the provider dashboard. "refunded" records the provider-confirmed
+// refund locally (no provider call is made); "not_refunded" releases the lock so
+// the normal refund path can be retried. Both require the lock to be present.
+func (h *Handler) ReconcileRefund(c *gin.Context) {
+	id := c.Param("id")
+	var req struct {
+		Outcome          string `json:"outcome" binding:"required,oneof=refunded not_refunded"`
+		ProviderRefundID string `json:"provider_refund_id"`
+		Amount           int    `json:"amount"`
+		Notes            string `json:"notes"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "outcome must be 'refunded' or 'not_refunded'", "code": errcodes.EOrdRefundFailed.Code})
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var order models.Order
+	if err := h.db.Collection("orders").FindOne(ctx, bson.M{"_id": id}).Decode(&order); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Order not found"})
+		return
+	}
+	if !order.RefundReconciliationRequired && !order.RefundProcessing {
+		c.JSON(http.StatusConflict, gin.H{"error": "No refund reconciliation is pending for this order", "code": errcodes.EOrdRefundFailed.Code})
+		return
+	}
+	lockFilter := bson.M{"_id": id, "$or": []bson.M{{"refund_reconciliation_required": true}, {"refund_processing": true}}}
+	unlock := bson.M{"refund_processing": "", "refund_processing_started_at": "", "refund_reconciliation_required": "", "refund_reconciliation_error": "", "refund_reconciliation_id": ""}
+	now := time.Now()
+
+	if req.Outcome == "not_refunded" {
+		result, err := h.db.Collection("orders").UpdateOne(ctx, lockFilter, bson.M{"$set": bson.M{"updated_at": now}, "$unset": unlock})
+		if err != nil || result.MatchedCount == 0 {
+			c.JSON(http.StatusConflict, gin.H{"error": "Refund reconciliation state changed; refresh and retry", "code": errcodes.EOrdRefundFailed.Code})
+			return
+		}
+		// A late-payment refund claim lives on the payment record too. Release it
+		// so a retried refund is not blocked by a stale provider claim.
+		_, _ = h.db.Collection("payments").UpdateOne(ctx, bson.M{"order_id": id, "status": "refund_processing"}, bson.M{"$set": bson.M{"status": "paid", "updated_at": now}})
+		c.Set("audit_reason", req.Notes)
+		c.JSON(http.StatusOK, gin.H{"message": "Refund lock released; the refund can be retried", "payment_status": order.PaymentStatus})
+		return
+	}
+
+	providerRefundID := strings.TrimSpace(req.ProviderRefundID)
+	if providerRefundID == "" {
+		providerRefundID = order.RefundReconciliationID
+	}
+	if providerRefundID == "" || len(providerRefundID) > 100 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "provider_refund_id from the payment provider is required", "code": errcodes.EOrdRefundFailed.Code})
+		return
+	}
+	maxOnlineRefund := order.Total
+	if order.PaymentPlan == "partial" && order.AdvanceAmount > 0 {
+		maxOnlineRefund = order.AdvanceAmount
+	}
+	amount := req.Amount
+	if amount <= 0 {
+		amount = order.RefundRequestedAmount
+	}
+	if amount <= 0 {
+		amount = maxOnlineRefund - order.RefundAmount
+	}
+	if amount <= 0 || amount > maxOnlineRefund-order.RefundAmount {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "amount must be positive and within the remaining online-refundable value", "code": errcodes.EOrdRefundAmount.Code, "remaining_refundable": maxOnlineRefund - order.RefundAmount})
+		return
+	}
+	for _, refund := range order.Refunds {
+		if refund.RefundID == providerRefundID {
+			c.JSON(http.StatusConflict, gin.H{"error": "This provider refund is already recorded", "code": errcodes.EOrdRefundFailed.Code})
+			return
+		}
+	}
+	newRefundTotal := order.RefundAmount + amount
+	paymentStatus := "paid"
+	if newRefundTotal >= maxOnlineRefund {
+		paymentStatus = "refunded"
+	}
+	recordFilter := bson.M{"_id": id, "refunds.refund_id": bson.M{"$ne": providerRefundID}, "$or": lockFilter["$or"]}
+	if order.RefundAmount == 0 {
+		recordFilter["$and"] = []bson.M{{"$or": []bson.M{{"refund_amount": 0}, {"refund_amount": bson.M{"$exists": false}}}}}
+	} else {
+		recordFilter["refund_amount"] = order.RefundAmount
+	}
+	result, err := h.db.Collection("orders").UpdateOne(ctx, recordFilter, bson.M{
+		"$set": bson.M{
+			"payment_status": paymentStatus, "refund_id": providerRefundID,
+			"refund_amount": newRefundTotal, "refund_requested_amount": 0, "refunded_at": now, "updated_at": now,
+		},
+		"$push":  bson.M{"refunds": bson.M{"refund_id": providerRefundID, "amount": amount, "processed_at": now}},
+		"$unset": unlock,
+	})
+	if err != nil || result.MatchedCount == 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "Refund reconciliation state changed; refresh and retry", "code": errcodes.EOrdRefundFailed.Code})
+		return
+	}
+	_, _ = h.db.Collection("payments").UpdateOne(ctx, bson.M{"order_id": id, "status": "refund_processing"}, bson.M{"$set": bson.M{"status": "refunded", "updated_at": now}})
+
+	if order.InvoiceNumber != "" {
+		if h.creditNotes == nil {
+			_, _ = h.db.Collection("orders").UpdateOne(context.Background(), bson.M{"_id": id}, bson.M{"$set": bson.M{"credit_note_reconciliation_required": true, "credit_note_reconciliation_error": "credit note issuer is unavailable", "credit_note_reconciliation_refund_id": providerRefundID, "credit_note_reconciliation_amount": amount, "updated_at": time.Now()}})
+		} else {
+			creditCtx, creditCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			creditErr := h.creditNotes.IssueCreditNote(creditCtx, &order, providerRefundID, amount)
+			creditCancel()
+			if creditErr != nil {
+				_, _ = h.db.Collection("orders").UpdateOne(context.Background(), bson.M{"_id": id}, bson.M{"$set": bson.M{"credit_note_reconciliation_required": true, "credit_note_reconciliation_error": creditErr.Error(), "credit_note_reconciliation_refund_id": providerRefundID, "credit_note_reconciliation_amount": amount, "updated_at": time.Now()}})
+			}
+		}
+	}
+	log.Info("REFUND_RECONCILE", "Provider-confirmed refund recorded", "order_id", id, "refund_id", providerRefundID, "amount", amount)
+	c.Set("audit_provider_reference", providerRefundID)
+	c.Set("audit_reason", req.Notes)
+	c.JSON(http.StatusOK, gin.H{"message": "Provider refund recorded", "refund_id": providerRefundID, "refund_amount": amount, "payment_status": paymentStatus})
 }
 
 func (h *Handler) ReconcileCreditNote(c *gin.Context) {

@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -42,6 +43,24 @@ func NewHandler(db *mongo.Database, cfg *config.Config) *Handler { return &Handl
 
 // WithNotifier injects the notification service (optional — nil means no notifications).
 func (h *Handler) WithNotifier(n *notify.Notifier) *Handler { h.notifier = n; return h }
+
+// providerRejectedError is a definitive 4xx from the payment provider: no
+// provider order was created, so the attempt can be retried without a
+// reconciliation lock. Timeouts and 5xx responses stay ambiguous.
+type providerRejectedError struct {
+	provider string
+	status   int
+	body     string
+}
+
+func (e *providerRejectedError) Error() string {
+	return fmt.Sprintf("%s rejected order creation (status %d): %s", e.provider, e.status, e.body)
+}
+
+func isProviderRejected(err error) bool {
+	var rejected *providerRejectedError
+	return errors.As(err, &rejected)
+}
 
 // ==================== GATEWAY ROUTER ====================
 
@@ -112,7 +131,10 @@ func (h *Handler) createRazorpayOrder(amountPaise int, currency, receipt string)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		return "", &providerRejectedError{provider: "razorpay", status: resp.StatusCode, body: string(body)}
+	}
+	if resp.StatusCode >= 500 {
 		return "", fmt.Errorf("razorpay status %d: %s", resp.StatusCode, string(body))
 	}
 	var result map[string]interface{}
@@ -167,7 +189,10 @@ func (h *Handler) createCashfreeOrder(amountPaise int, currency, orderID, custom
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		return "", "", &providerRejectedError{provider: "cashfree", status: resp.StatusCode, body: string(body)}
+	}
+	if resp.StatusCode >= 500 {
 		return "", "", fmt.Errorf("cashfree status %d: %s", resp.StatusCode, string(body))
 	}
 
@@ -349,6 +374,12 @@ func (h *Handler) Create(c *gin.Context) {
 		}
 	}()
 	markAmbiguous := func(providerErr error) {
+		if isProviderRejected(providerErr) {
+			// The provider answered with a definitive rejection: nothing was created
+			// on its side, so release the claim and let the customer retry.
+			log.Warn("CREATE", "Provider rejected payment creation; claim released", "order_id", order.ID, "err", providerErr.Error())
+			return
+		}
 		claimResolved = true
 		h.db.Collection("orders").UpdateOne(context.Background(), bson.M{"_id": order.ID, "payment_creation_token": claimToken}, bson.M{"$set": bson.M{"payment_reconciliation_required": true, "payment_reconciliation_error": providerErr.Error(), "updated_at": time.Now()}})
 	}
@@ -368,7 +399,7 @@ func (h *Handler) Create(c *gin.Context) {
 		if err != nil {
 			markAmbiguous(err)
 			log.Error("CREATE", "Stripe PaymentIntent failed", "err", err.Error())
-			c.JSON(http.StatusBadGateway, gin.H{"error": "Payment gateway error: " + err.Error()})
+			c.JSON(http.StatusBadGateway, gin.H{"error": "Payment gateway is temporarily unavailable. Please try again.", "code": errcodes.EPayCreateFailed.Code})
 			return
 		}
 		stripePaymentIntentID = pi.ID
@@ -407,7 +438,7 @@ func (h *Handler) Create(c *gin.Context) {
 		if err != nil {
 			markAmbiguous(err)
 			log.Error("CREATE", "Razorpay order failed", "err", err.Error())
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Payment gateway error: " + err.Error()})
+			c.JSON(http.StatusBadGateway, gin.H{"error": "Payment gateway is temporarily unavailable. Please try again.", "code": errcodes.EPayCreateFailed.Code})
 			return
 		}
 		gatewayOrderID = rzpOrderID
@@ -418,7 +449,7 @@ func (h *Handler) Create(c *gin.Context) {
 		if err != nil {
 			markAmbiguous(err)
 			log.Error("CREATE", "Cashfree order failed", "err", err.Error())
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Payment gateway error: " + err.Error()})
+			c.JSON(http.StatusBadGateway, gin.H{"error": "Payment gateway is temporarily unavailable. Please try again.", "code": errcodes.EPayCreateFailed.Code})
 			return
 		}
 		gatewayOrderID = cfOrderID
