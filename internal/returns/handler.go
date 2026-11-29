@@ -31,30 +31,33 @@ func NewHandler(db *mongo.Database, cfg *config.Config) *Handler {
 
 type returnItemRequest struct {
 	ProductID string `json:"product_id" binding:"required"`
+	VariantID string `json:"variant_id,omitempty"`
 	Qty       int    `json:"qty" binding:"required,gt=0"`
 	Reason    string `json:"reason" binding:"required"`
 }
 
 func validateReturnItems(orderItems []models.OrderItem, requested []returnItemRequest) ([]models.ReturnItem, error) {
+	lineKey := func(productID, variantID string) string { return productID + "\x00" + variantID }
 	purchasedQty := make(map[string]int, len(orderItems))
 	for _, item := range orderItems {
-		purchasedQty[item.ProductID] += item.Quantity
+		purchasedQty[lineKey(item.ProductID, item.VariantID)] += item.Quantity
 	}
 	seen := make(map[string]bool, len(requested))
 	items := make([]models.ReturnItem, 0, len(requested))
 	for _, item := range requested {
-		maxQty, exists := purchasedQty[item.ProductID]
+		key := lineKey(item.ProductID, item.VariantID)
+		maxQty, exists := purchasedQty[key]
 		if !exists {
-			return nil, fmt.Errorf("return item is not part of this order")
+			return nil, fmt.Errorf("return item or selected variant is not part of this order")
 		}
-		if seen[item.ProductID] {
-			return nil, fmt.Errorf("duplicate product in return request")
+		if seen[key] {
+			return nil, fmt.Errorf("duplicate order line in return request")
 		}
 		if item.Qty > maxQty {
 			return nil, fmt.Errorf("return quantity for product %s exceeds purchased quantity of %d", item.ProductID, maxQty)
 		}
-		seen[item.ProductID] = true
-		items = append(items, models.ReturnItem{ProductID: item.ProductID, Qty: item.Qty, Reason: item.Reason})
+		seen[key] = true
+		items = append(items, models.ReturnItem{ProductID: item.ProductID, VariantID: item.VariantID, Qty: item.Qty, Reason: item.Reason})
 	}
 	return items, nil
 }
@@ -162,7 +165,7 @@ func (h *Handler) Get(c *gin.Context) {
 	defer cancel()
 
 	var rr models.ReturnRequest
-	err := h.db.Collection("return_requests").FindOne(ctx, bson.M{"order_id": orderID, "user_id": userID}).Decode(&rr)
+	err := h.db.Collection("return_requests").FindOne(ctx, bson.M{"order_id": orderID, "user_id": userID}, options.FindOne().SetSort(bson.D{{Key: "created_at", Value: -1}})).Decode(&rr)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "No return request found", "code": errcodes.ERtnNotFound.Code})
 		return

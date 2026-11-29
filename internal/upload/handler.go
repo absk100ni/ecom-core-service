@@ -79,7 +79,7 @@ func (h *Handler) PresignedURL(c *gin.Context) {
 		}
 		publicBase = fmt.Sprintf("https://%s.s3.%s.amazonaws.com", h.cfg.S3Bucket, h.cfg.S3Region)
 	}
-	publicURL := publicBase + "/" + key
+	publicURL := strings.TrimRight(publicBase, "/") + "/" + key
 
 	// NOTE: Presigned PUT URL via stdlib SigV4 (see presign.go — verified
 	// against the official AWS documentation test vector). Credentials come

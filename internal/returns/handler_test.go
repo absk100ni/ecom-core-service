@@ -57,7 +57,8 @@ func TestNonDeliveredRejection(t *testing.T) {
 
 func TestValidateReturnItems(t *testing.T) {
 	orderItems := []models.OrderItem{
-		{ProductID: "product-a", Quantity: 2},
+		{ProductID: "product-a", VariantID: "red", Quantity: 2},
+		{ProductID: "product-a", VariantID: "blue", Quantity: 1},
 		{ProductID: "product-b", Quantity: 1},
 	}
 
@@ -66,10 +67,12 @@ func TestValidateReturnItems(t *testing.T) {
 		requested []returnItemRequest
 		wantErr   bool
 	}{
-		{"valid subset", []returnItemRequest{{ProductID: "product-a", Qty: 1, Reason: "damaged"}}, false},
-		{"quantity exceeds purchase", []returnItemRequest{{ProductID: "product-a", Qty: 3, Reason: "damaged"}}, true},
+		{"valid subset", []returnItemRequest{{ProductID: "product-a", VariantID: "red", Qty: 1, Reason: "damaged"}}, false},
+		{"quantity exceeds purchase", []returnItemRequest{{ProductID: "product-a", VariantID: "red", Qty: 3, Reason: "damaged"}}, true},
+		{"unknown variant", []returnItemRequest{{ProductID: "product-a", VariantID: "green", Qty: 1, Reason: "wrong item"}}, true},
 		{"unknown product", []returnItemRequest{{ProductID: "product-c", Qty: 1, Reason: "wrong item"}}, true},
-		{"duplicate product", []returnItemRequest{{ProductID: "product-a", Qty: 1, Reason: "damaged"}, {ProductID: "product-a", Qty: 1, Reason: "damaged"}}, true},
+		{"duplicate order line", []returnItemRequest{{ProductID: "product-a", VariantID: "red", Qty: 1, Reason: "damaged"}, {ProductID: "product-a", VariantID: "red", Qty: 1, Reason: "damaged"}}, true},
+		{"different variants are distinct", []returnItemRequest{{ProductID: "product-a", VariantID: "red", Qty: 1, Reason: "damaged"}, {ProductID: "product-a", VariantID: "blue", Qty: 1, Reason: "damaged"}}, false},
 	}
 
 	for _, test := range tests {

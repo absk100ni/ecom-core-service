@@ -94,18 +94,19 @@ func (h *Handler) Get(c *gin.Context) {
 		total += price * item.Quantity
 		refreshedItems = append(refreshedItems, models.CartItem{
 			ProductID: item.ProductID, VariantID: item.VariantID, VariantLabel: variantLabel, Name: name,
-			Price: price, Quantity: item.Quantity, Image: image,
+			Price: price, Quantity: item.Quantity, Image: image, AdvancePercent: product.AdvancePercent,
 		})
 		enriched = append(enriched, gin.H{
-			"product_id":    item.ProductID,
-			"variant_id":    item.VariantID,
-			"variant_label": variantLabel,
-			"name":          name,
-			"price":         price,
-			"quantity":      item.Quantity,
-			"image":         image,
-			"stock":         stock,
-			"available":     available,
+			"product_id":      item.ProductID,
+			"variant_id":      item.VariantID,
+			"variant_label":   variantLabel,
+			"name":            name,
+			"price":           price,
+			"quantity":        item.Quantity,
+			"image":           image,
+			"stock":           stock,
+			"available":       available,
+			"advance_percent": product.AdvancePercent,
 		})
 	}
 
@@ -180,7 +181,7 @@ func (h *Handler) AddItem(c *gin.Context) {
 	item := models.CartItem{
 		ProductID: product.ID, VariantID: req.VariantID, VariantLabel: variantLabel,
 		Name: product.Name, Price: price, Quantity: req.Quantity,
-		Image: product.Thumbnail,
+		Image: product.Thumbnail, AdvancePercent: product.AdvancePercent,
 	}
 
 	var cart models.Cart

@@ -87,7 +87,7 @@ func TestMonitorLeaseAndAnomalyLifecycle(t *testing.T) {
 	if second.acquireLease(ctx) {
 		t.Fatal("second monitor must not acquire active lease")
 	}
-	_, err := db.Collection("orders").InsertOne(ctx, bson.M{"_id": "order-1", "status": "pending", "payment_status": "pending", "stock_released": false, "created_at": now.Add(-2 * time.Hour), "updated_at": now.Add(-2 * time.Hour)})
+	_, err := db.Collection("orders").InsertOne(ctx, bson.M{"_id": "order-1", "status": "placed", "payment_status": "pending", "stock_released": false, "created_at": now.Add(-2 * time.Hour), "updated_at": now.Add(-2 * time.Hour)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,6 +129,8 @@ func TestPaymentAndShipmentMismatchAnomalies(t *testing.T) {
 	_, err := db.Collection("orders").InsertMany(ctx, []interface{}{
 		bson.M{"_id": "payment-mismatch", "status": "placed", "payment_status": "pending", "payment_validation_mismatch": true, "created_at": now, "updated_at": now},
 		bson.M{"_id": "shipment-mismatch", "status": "processing", "payment_status": "paid", "shipment_cancellation_blocked": true, "shipment_id": "shipment-1", "created_at": now, "updated_at": now},
+		bson.M{"_id": "payment-reconcile", "status": "confirmed", "payment_status": "paid", "payment_reconciliation_required": true, "created_at": now, "updated_at": now},
+		bson.M{"_id": "shipmozo-sync", "status": "processing", "payment_status": "paid", "shipment_id": "shipment-2", "shipmozo_sync_failures": 5, "created_at": now, "updated_at": now},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -138,11 +140,43 @@ func TestPaymentAndShipmentMismatchAnomalies(t *testing.T) {
 	if err := service.Scan(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{EventPaymentAmountMismatch + ":payment-mismatch", EventShipmentCancelMismatch + ":shipment-mismatch"} {
+	for _, key := range []string{
+		EventPaymentAmountMismatch + ":payment-mismatch",
+		EventShipmentCancelMismatch + ":shipment-mismatch",
+		EventPaymentReconciliation + ":payment-reconcile",
+		EventShipmozoSyncFailed + ":shipmozo-sync",
+	} {
 		var anomaly Anomaly
 		if err := db.Collection("ops_anomalies").FindOne(ctx, bson.M{"_id": key, "active": true}).Decode(&anomaly); err != nil {
 			t.Fatalf("missing active anomaly %s: %v", key, err)
 		}
+	}
+}
+
+func TestExternallyManagedAnomalyIsNotAutoResolved(t *testing.T) {
+	db := integrationDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	_, err := db.Collection("ops_anomalies").InsertOne(ctx, bson.M{
+		"_id": "OPS_TRACKING_POLL_FAILED:shipment-1", "event_code": "OPS_TRACKING_POLL_FAILED",
+		"severity": "high", "resource_type": "shipment", "resource_id": "shipment-1",
+		"summary": "tracking failed", "recommendation": "investigate", "active": true,
+		"first_seen": now, "last_seen": now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := New(db, &config.Config{PendingOrderTTLMinutes: 30, OpsShipmentStaleMinutes: 120, OpsRefundStaleMinutes: 60}, nil)
+	service.now = func() time.Time { return now }
+	if err := service.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var anomaly Anomaly
+	if err := db.Collection("ops_anomalies").FindOne(ctx, bson.M{"_id": "OPS_TRACKING_POLL_FAILED:shipment-1"}).Decode(&anomaly); err != nil {
+		t.Fatal(err)
+	}
+	if !anomaly.Active {
+		t.Fatal("externally managed tracking anomaly was incorrectly auto-resolved")
 	}
 }
 

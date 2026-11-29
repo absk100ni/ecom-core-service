@@ -77,6 +77,10 @@ func (h *Handler) CreateShipment(c *gin.Context) {
 		return
 	}
 
+	if order.PaymentReconciliationRequired {
+		c.JSON(http.StatusConflict, gin.H{"error": "Payment reconciliation must be completed before shipment creation", "code": errcodes.EShprNotReady.Code})
+		return
+	}
 	// Validate: order must be confirmed and advance paid
 	if order.Status != "confirmed" && order.Status != "processing" {
 		log.WarnWithCode("SHIP", errcodes.EShprNotReady.Code, "Order not ready to ship", "order_id", orderID, "status", order.Status)
@@ -188,7 +192,8 @@ func (h *Handler) CreateShipment(c *gin.Context) {
 	request := ShipmentRequest{
 		OrderNumber: order.OrderNumber, OrderDate: order.CreatedAt, PaymentType: paymentType, CODAmountPaise: codAmount,
 		CustomerName: order.ShippingAddress.Name, CustomerPhone: order.ShippingAddress.Phone, Address: order.ShippingAddress,
-		Items: order.Items, WeightGrams: weightGrams, LengthCM: lengthCM, WidthCM: widthCM, HeightCM: heightCM,
+		Items: order.Items, ShippingCostPaise: order.ShippingCost, DiscountPaise: order.Discount,
+		WeightGrams: weightGrams, LengthCM: lengthCM, WidthCM: widthCM, HeightCM: heightCM,
 	}
 	pushOnly := c.Query("push_only") == "true"
 	var result ShipmentResult

@@ -8,6 +8,12 @@ func TestValidateProductionAllowsDevelopment(t *testing.T) {
 	}
 }
 
+func TestValidateProductionRejectsUnknownEnvironment(t *testing.T) {
+	if err := ValidateProduction(&Config{Environment: "prod"}); err == nil {
+		t.Fatal("unknown environment must not bypass production validation")
+	}
+}
+
 func TestValidateProductionRejectsUnsafeConfiguration(t *testing.T) {
 	cfg := &Config{Environment: "production", PaymentGateway: "razorpay", CORSOrigins: "*", JWTSecret: "dev-secret-key", GuestTokenSecret: "dev-guest-secret"}
 	if err := ValidateProduction(cfg); err == nil {
@@ -15,14 +21,31 @@ func TestValidateProductionRejectsUnsafeConfiguration(t *testing.T) {
 	}
 }
 
+func TestValidateProductionRejectsSharedGuestSecretAndUnsupportedGateway(t *testing.T) {
+	cfg := &Config{
+		Environment: "production", BindHost: "0.0.0.0", BindHostSet: true, CheckoutEnabledSet: true,
+		JWTSecret: "same-secret", GuestTokenSecret: "same-secret", GoogleClientID: "google", CORSOrigins: "https://lucubraelec.in",
+		PaymentGateway: "stripe", StripeSecretKey: "set", StripePublishableKey: "set", StripeWebhookSecret: "set",
+		ShipmozoPublicKey: "set", ShipmozoPrivateKey: "set", ShipmozoWarehouseID: "set",
+		S3Bucket: "assets", S3Region: "ap-south-1", S3PublicBaseURL: "https://assets.example.com",
+		BusinessLegalName: "Business", BusinessAddress: "Address", BusinessGSTIN: "06ABCDE1234F1Z5", BusinessState: "Haryana", BusinessStateCode: "06",
+		ShippingGSTPercent: 18, ShippingHSNCode: "996812", StoreName: "LucubraElec", StoreURL: "https://lucubraelec.in",
+	}
+	if err := ValidateProduction(cfg); err == nil {
+		t.Fatal("expected shared guest secret and unsupported launch gateway to fail")
+	}
+}
+
 func TestValidateProductionAcceptsCompleteConfiguration(t *testing.T) {
 	cfg := &Config{
 		Environment: "production", BindHost: "0.0.0.0", BindHostSet: true, CheckoutEnabled: false, CheckoutEnabledSet: true,
-		JWTSecret: "strong-jwt", GuestTokenSecret: "strong-guest", CORSOrigins: "https://lucubraelec.in",
+		JWTSecret: "jwt-secret-32-characters-minimum-123", GuestTokenSecret: "guest-secret-32-characters-minimum", GoogleClientID: "google-client", CORSOrigins: "https://lucubraelec.in",
+		PartialPaymentEnabled: true, PartialPaymentDefaultPercent: 20, AllowFullCOD: false,
 		PaymentGateway: "razorpay", RazorpayKeyID: "configured", RazorpaySecret: "configured", RazorpayWebhookSecret: "configured",
 		ShipmozoPublicKey: "configured", ShipmozoPrivateKey: "configured", ShipmozoWarehouseID: "configured", ShippingWebhookToken: "configured",
 		S3Bucket: "assets", S3Region: "ap-south-1", S3PublicBaseURL: "https://assets.example.com",
 		BusinessLegalName: "Business", BusinessAddress: "Address", BusinessGSTIN: "06ABCDE1234F1Z5", BusinessState: "Haryana", BusinessStateCode: "06",
+		ShippingGSTPercent: 18, ShippingHSNCode: "996812", StoreName: "LucubraElec", StoreURL: "https://lucubraelec.in",
 	}
 	if err := ValidateProduction(cfg); err != nil {
 		t.Fatalf("complete configuration should pass: %v", err)

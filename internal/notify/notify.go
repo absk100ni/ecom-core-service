@@ -3,9 +3,11 @@ package notify
 import (
 	"crypto/tls"
 	"fmt"
+	"html"
 	"net"
 	"net/smtp"
 	"strings"
+	"time"
 
 	"ecom-core-service/internal/config"
 	"ecom-core-service/internal/models"
@@ -116,11 +118,7 @@ func (n *Notifier) storeURL() string {
 // sendEmail dispatches via SMTP or logs in mock mode
 func (n *Notifier) sendEmail(to, subject, htmlBody string) {
 	if n.cfg.SMTPHost == "" {
-		log.Info("sendEmail", "Mock email sent",
-			"to", to,
-			"subject", subject,
-			"body_len", len(htmlBody),
-		)
+		log.Info("sendEmail", "Mock email generated", "subject", subject, "body_len", len(htmlBody))
 		return
 	}
 
@@ -141,11 +139,13 @@ func (n *Notifier) sendEmail(to, subject, htmlBody string) {
 	auth := smtp.PlainAuth("", n.cfg.SMTPUser, n.cfg.SMTPPass, n.cfg.SMTPHost)
 
 	// Use STARTTLS
-	conn, err := net.Dial("tcp", addr)
+	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
 	if err != nil {
 		log.Error("sendEmail", "SMTP dial failed", "err", err.Error(), "addr", addr)
 		return
 	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 	client, err := smtp.NewClient(conn, n.cfg.SMTPHost)
 	if err != nil {
 		log.Error("sendEmail", "SMTP client creation failed", "err", err.Error())
@@ -156,7 +156,8 @@ func (n *Notifier) sendEmail(to, subject, htmlBody string) {
 
 	tlsConfig := &tls.Config{ServerName: n.cfg.SMTPHost}
 	if err := client.StartTLS(tlsConfig); err != nil {
-		log.Warn("sendEmail", "STARTTLS failed, continuing plain", "err", err.Error())
+		log.Error("sendEmail", "STARTTLS failed; refusing to send credentials or email over plaintext", "err", err.Error())
+		return
 	}
 
 	if err := client.Auth(auth); err != nil {
@@ -185,7 +186,7 @@ func (n *Notifier) sendEmail(to, subject, htmlBody string) {
 		return
 	}
 	client.Quit()
-	log.Info("sendEmail", "Email sent", "to", to, "subject", subject)
+	log.Info("sendEmail", "Email sent", "subject", subject)
 }
 
 func (n *Notifier) sendOrderConfirmedEmail(order *models.Order, user *models.User) {
@@ -198,7 +199,7 @@ func (n *Notifier) sendOrderConfirmedEmail(order *models.Order, user *models.Use
 	itemsHTML := ""
 	for _, item := range order.Items {
 		itemsHTML += fmt.Sprintf(`<tr><td style="padding:8px;border-bottom:1px solid #eee">%s</td><td style="padding:8px;border-bottom:1px solid #eee;text-align:center">%d</td><td style="padding:8px;border-bottom:1px solid #eee;text-align:right">₹%.2f</td></tr>`,
-			item.Name, item.Quantity, float64(item.Price*item.Quantity)/100)
+			html.EscapeString(item.Name), item.Quantity, float64(item.Price*item.Quantity)/100)
 	}
 
 	codNote := ""
@@ -212,7 +213,7 @@ func (n *Notifier) sendOrderConfirmedEmail(order *models.Order, user *models.Use
 	}
 
 	addr := order.ShippingAddress
-	addrStr := strings.Join([]string{addr.Name, addr.Line1, addr.Line2, addr.City, addr.State, addr.Pincode}, ", ")
+	addrStr := strings.Join([]string{html.EscapeString(addr.Name), html.EscapeString(addr.Line1), html.EscapeString(addr.Line2), html.EscapeString(addr.City), html.EscapeString(addr.State), html.EscapeString(addr.Pincode)}, ", ")
 	addrStr = strings.ReplaceAll(addrStr, ", , ", ", ")
 
 	subject := fmt.Sprintf("Order Confirmed - %s | %s", order.OrderNumber, n.storeName())
@@ -252,10 +253,11 @@ func (n *Notifier) sendRefundEmail(order *models.Order, user *models.User, amoun
 func (n *Notifier) sendContactNotifyEmail(name, email, subject, message string) {
 	notifyEmail := n.cfg.ContactNotifyEmail
 	if notifyEmail == "" {
-		log.Info("sendContactNotifyEmail", "CONTACT_NOTIFY_EMAIL unset, skipping", "from", email)
+		log.Info("sendContactNotifyEmail", "CONTACT_NOTIFY_EMAIL unset, skipping")
 		return
 	}
-	subj := fmt.Sprintf("New Contact Message: %s | %s", subject, n.storeName())
-	body := fmt.Sprintf(tplContactNotify, n.storeName(), name, email, subject, message, n.storeName())
+	safeSubject := strings.NewReplacer("\r", " ", "\n", " ").Replace(subject)
+	subj := fmt.Sprintf("New Contact Message: %s | %s", safeSubject, n.storeName())
+	body := fmt.Sprintf(tplContactNotify, html.EscapeString(n.storeName()), html.EscapeString(name), html.EscapeString(email), html.EscapeString(subject), html.EscapeString(message), html.EscapeString(n.storeName()))
 	n.sendEmail(notifyEmail, subj, body)
 }

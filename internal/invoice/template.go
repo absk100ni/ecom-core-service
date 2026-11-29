@@ -2,6 +2,7 @@ package invoice
 
 import (
 	"fmt"
+	"html"
 	"strings"
 	"time"
 
@@ -17,15 +18,22 @@ func (h *Handler) renderInvoiceHTML(order *models.Order, lines []InvoiceLine, is
 	}
 
 	addr := order.ShippingAddress
-	buyerAddr := fmt.Sprintf("%s<br>%s", addr.Name, addr.Line1)
+	buyerAddr := fmt.Sprintf("%s<br>%s", html.EscapeString(addr.Name), html.EscapeString(addr.Line1))
 	if addr.Line2 != "" {
-		buyerAddr += "<br>" + addr.Line2
+		buyerAddr += "<br>" + html.EscapeString(addr.Line2)
 	}
-	buyerAddr += fmt.Sprintf("<br>%s, %s - %s", addr.City, addr.State, addr.Pincode)
+	buyerAddr += fmt.Sprintf("<br>%s, %s - %s", html.EscapeString(addr.City), html.EscapeString(addr.State), html.EscapeString(addr.Pincode))
+	businessLegalName := html.EscapeString(h.cfg.BusinessLegalName)
+	businessAddress := html.EscapeString(h.cfg.BusinessAddress)
+	businessGSTIN := html.EscapeString(h.cfg.BusinessGSTIN)
+	businessState := html.EscapeString(h.cfg.BusinessState)
+	businessStateCode := html.EscapeString(h.cfg.BusinessStateCode)
+	invoiceNumber := html.EscapeString(order.InvoiceNumber)
+	orderNumber := html.EscapeString(order.OrderNumber)
 
 	// Header
 	sb.WriteString(`<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">`)
-	sb.WriteString(`<title>Invoice ` + order.InvoiceNumber + `</title>`)
+	sb.WriteString(`<title>Invoice ` + invoiceNumber + `</title>`)
 	sb.WriteString(`<style>
 @media print{body{margin:0}@page{size:A4;margin:10mm}}
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:12px;color:#333;max-width:210mm;margin:0 auto;padding:20px}
@@ -46,20 +54,20 @@ th{background:#f5f5f5;font-weight:600}
 	// Invoice header
 	sb.WriteString(`<div class="inv-header"><div>`)
 	sb.WriteString(fmt.Sprintf(`<div class="inv-title">TAX INVOICE</div>`))
-	sb.WriteString(fmt.Sprintf(`<div><strong>%s</strong></div>`, h.cfg.BusinessLegalName))
-	sb.WriteString(fmt.Sprintf(`<div>%s</div>`, h.cfg.BusinessAddress))
-	sb.WriteString(fmt.Sprintf(`<div>GSTIN: %s</div>`, h.cfg.BusinessGSTIN))
-	sb.WriteString(fmt.Sprintf(`<div>State: %s (%s)</div>`, h.cfg.BusinessState, h.cfg.BusinessStateCode))
+	sb.WriteString(fmt.Sprintf(`<div><strong>%s</strong></div>`, businessLegalName))
+	sb.WriteString(fmt.Sprintf(`<div>%s</div>`, businessAddress))
+	sb.WriteString(fmt.Sprintf(`<div>GSTIN: %s</div>`, businessGSTIN))
+	sb.WriteString(fmt.Sprintf(`<div>State: %s (%s)</div>`, businessState, businessStateCode))
 	sb.WriteString(`</div><div style="text-align:right">`)
-	sb.WriteString(fmt.Sprintf(`<div><strong>Invoice #:</strong> %s</div>`, order.InvoiceNumber))
+	sb.WriteString(fmt.Sprintf(`<div><strong>Invoice #:</strong> %s</div>`, invoiceNumber))
 	sb.WriteString(fmt.Sprintf(`<div><strong>Date:</strong> %s</div>`, invDate.Format("02-Jan-2006")))
-	sb.WriteString(fmt.Sprintf(`<div><strong>Order:</strong> %s</div>`, order.OrderNumber))
+	sb.WriteString(fmt.Sprintf(`<div><strong>Order:</strong> %s</div>`, orderNumber))
 	sb.WriteString(`</div></div>`)
 
 	// Addresses
 	sb.WriteString(`<div class="addr-block">`)
-	sb.WriteString(fmt.Sprintf(`<div><strong>Bill To / Ship To:</strong><br>%s<br>Phone: %s</div>`, buyerAddr, addr.Phone))
-	sb.WriteString(fmt.Sprintf(`<div><strong>Place of Supply:</strong> %s</div>`, addr.State))
+	sb.WriteString(fmt.Sprintf(`<div><strong>Bill To / Ship To:</strong><br>%s<br>Phone: %s</div>`, buyerAddr, html.EscapeString(addr.Phone)))
+	sb.WriteString(fmt.Sprintf(`<div><strong>Place of Supply:</strong> %s</div>`, html.EscapeString(addr.State)))
 	sb.WriteString(`</div>`)
 
 	// Line items table
@@ -80,14 +88,14 @@ th{background:#f5f5f5;font-weight:600}
 			// Handle odd paise: CGST gets floor, SGST gets remainder
 			sgstTax := line.GSTAmount - halfTax
 			sb.WriteString(fmt.Sprintf(`<tr><td>%d</td><td>%s</td><td>%s</td><td class="text-center">%d</td><td class="text-right">₹%.2f</td><td class="text-right">-₹%.2f</td><td class="text-right">₹%.2f</td><td class="text-center">%d%%</td><td class="text-right">₹%.2f</td><td class="text-center">%d%%</td><td class="text-right">₹%.2f</td><td class="text-right">₹%.2f</td></tr>`,
-				i+1, line.Description, line.HSN, line.Qty,
+				i+1, html.EscapeString(line.Description), html.EscapeString(line.HSN), line.Qty,
 				float64(line.UnitPrice)/100, float64(line.Discount)/100, float64(line.TaxableValue)/100,
 				halfRate, float64(halfTax)/100,
 				halfRate, float64(sgstTax)/100,
 				float64(line.LineTotal)/100))
 		} else {
 			sb.WriteString(fmt.Sprintf(`<tr><td>%d</td><td>%s</td><td>%s</td><td class="text-center">%d</td><td class="text-right">₹%.2f</td><td class="text-right">-₹%.2f</td><td class="text-right">₹%.2f</td><td class="text-center">%d%%</td><td class="text-right">₹%.2f</td><td class="text-right">₹%.2f</td></tr>`,
-				i+1, line.Description, line.HSN, line.Qty,
+				i+1, html.EscapeString(line.Description), html.EscapeString(line.HSN), line.Qty,
 				float64(line.UnitPrice)/100, float64(line.Discount)/100, float64(line.TaxableValue)/100,
 				line.GSTRate, float64(line.GSTAmount)/100,
 				float64(line.LineTotal)/100))
@@ -110,7 +118,7 @@ th{background:#f5f5f5;font-weight:600}
 	// Footer
 	sb.WriteString(`<div class="footer">`)
 	sb.WriteString(`<p>This is a computer-generated invoice and does not require a signature.</p>`)
-	sb.WriteString(fmt.Sprintf(`<p>%s | GSTIN: %s</p>`, h.cfg.BusinessLegalName, h.cfg.BusinessGSTIN))
+	sb.WriteString(fmt.Sprintf(`<p>%s | GSTIN: %s</p>`, businessLegalName, businessGSTIN))
 	sb.WriteString(`</div></body></html>`)
 
 	return sb.String()

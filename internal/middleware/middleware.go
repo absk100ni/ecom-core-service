@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -49,7 +50,7 @@ func AuthMiddleware(secret string) gin.HandlerFunc {
 		claims := &Claims{}
 		token, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (interface{}, error) {
 			return []byte(secret), nil
-		})
+		}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
 		if err != nil || !token.Valid {
 			log.Warn("AuthMiddleware", "Invalid or expired token", "ip", c.ClientIP())
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Invalid or expired token"})
@@ -81,12 +82,22 @@ type rateLimiter interface {
 }
 
 // RateLimitMiddleware limits requests per client IP to maxReq per window.
-//
-// When a shared limiter (Redis) is provided it enforces the limit consistently across all
-// app instances — the prerequisite for running more than one replica. If Redis is absent
-// or unreachable it transparently falls back to a per-process in-memory token-bucket, so a
-// single instance (or a Redis outage) still gets local protection rather than failing open.
 func RateLimitMiddleware(shared rateLimiter, maxReq int, window time.Duration) gin.HandlerFunc {
+	return rateLimitMiddleware(shared, maxReq, window, nil)
+}
+
+// RateLimitMiddlewareExcept applies the same limiter while exempting exact paths
+// that must never be dropped by customer traffic, such as payment webhooks and
+// health probes.
+func RateLimitMiddlewareExcept(shared rateLimiter, maxReq int, window time.Duration, excludedPaths ...string) gin.HandlerFunc {
+	excluded := make(map[string]struct{}, len(excludedPaths))
+	for _, path := range excludedPaths {
+		excluded[path] = struct{}{}
+	}
+	return rateLimitMiddleware(shared, maxReq, window, excluded)
+}
+
+func rateLimitMiddleware(shared rateLimiter, maxReq int, window time.Duration, excluded map[string]struct{}) gin.HandlerFunc {
 	type client struct {
 		limiter  *rate.Limiter
 		lastSeen time.Time
@@ -118,11 +129,23 @@ func RateLimitMiddleware(shared rateLimiter, maxReq int, window time.Duration) g
 	}
 
 	return func(c *gin.Context) {
+		if _, skip := excluded[c.Request.URL.Path]; skip {
+			c.Next()
+			return
+		}
 		ip := c.ClientIP()
+		route := c.FullPath()
+		if route == "" {
+			route = c.Request.URL.Path
+		}
+		// Every policy gets a distinct Redis namespace. Reusing ratelimit:<ip>
+		// caused the global browsing counter to consume guest checkout's much
+		// smaller allowance and made each policy inherit another policy's TTL.
+		sharedKey := fmt.Sprintf("ratelimit:%d:%d:%s:%s:%s", maxReq, int64(window/time.Second), c.Request.Method, route, ip)
 
 		allowed := true
 		if shared != nil {
-			ok, counted := shared.RateAllow(c.Request.Context(), "ratelimit:"+ip, maxReq, window)
+			ok, counted := shared.RateAllow(c.Request.Context(), sharedKey, maxReq, window)
 			if counted {
 				allowed = ok
 			} else {

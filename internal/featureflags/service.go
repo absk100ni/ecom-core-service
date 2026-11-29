@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"time"
 
+	"ecom-core-service/internal/config"
+
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -24,9 +26,12 @@ type Flag struct {
 	Key     string `json:"key" bson:"_id"`
 	Enabled bool   `json:"enabled" bson:"enabled"`
 }
-type Service struct{ db *mongo.Database }
+type Service struct {
+	db  *mongo.Database
+	cfg *config.Config
+}
 
-func New(db *mongo.Database) *Service { return &Service{db: db} }
+func New(db *mongo.Database, cfg *config.Config) *Service { return &Service{db: db, cfg: cfg} }
 func (s *Service) Seed(ctx context.Context) error {
 	for _, key := range []string{WebsiteMaintenance, PhoneLoginEnabled, GuestCheckoutEnabled} {
 		if _, err := s.db.Collection("feature_flags").UpdateOne(ctx, bson.M{"_id": key}, bson.M{"$setOnInsert": bson.M{"enabled": false}}, options.Update().SetUpsert(true)); err != nil {
@@ -84,6 +89,16 @@ func (s *Service) Update(c *gin.Context) {
 	if !keyPattern.MatchString(key) || c.ShouldBindJSON(&req) != nil {
 		c.JSON(400, gin.H{"error": "Invalid feature flag"})
 		return
+	}
+	if req.Enabled && s.cfg != nil && s.cfg.Environment == "production" {
+		if key == GuestCheckoutEnabled && (s.cfg.TurnstileSecretKey == "" || s.cfg.TurnstileBypass) {
+			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "Configure Turnstile and disable TURNSTILE_TEST_BYPASS before enabling guest checkout"})
+			return
+		}
+		if key == PhoneLoginEnabled && s.cfg.OTPService == "mock" {
+			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "Configure a real OTP provider before enabling phone login"})
+			return
+		}
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
 	defer cancel()

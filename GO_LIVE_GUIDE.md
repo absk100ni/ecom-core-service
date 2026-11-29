@@ -125,65 +125,36 @@ Leaving it blank disables caching — the store still works, just slower under l
 
 ---
 
-## 5. Stripe — Payments 🔴
+## 5. Razorpay — Payments 🔴
 
-**What it is:** The payment gateway. When a customer pays the advance online,
-Stripe securely handles the card/UPI payment and deposits money to your bank account.
-
-**Cost:** No monthly fee. ~**2% + GST per domestic transaction** (confirm your
-account's exact rate). Money settles to your bank in ~2–7 days.
-
-**⚠️ Important for India:** Stripe has historically restricted new Indian merchant
-signups. Check that your account gets **activated for live payments** early — if
-Stripe won't activate you, tell me and we flip the backend to Cashfree or Razorpay
-(the code for both is already built in, it's a one-line `.env` change).
+**What it is:** The launch payment gateway. Razorpay collects the online payment
+or advance and sends signed callbacks to the backend.
 
 **Steps:**
-1. Sign up at stripe.com → complete business verification (needs PAN, bank account,
-   business details; GSTIN helps).
-2. **Dashboard → Developers → API keys**: copy the **Secret key** (`sk_live_...`)
-   and **Publishable key** (`pk_live_...`).
-3. **Dashboard → Developers → Webhooks → Add endpoint**:
-   - URL: `https://api.yourstore.com/api/v1/payment/webhook`
-   - Events: `payment_intent.succeeded` and `payment_intent.payment_failed`
-   - After creating, copy the **Signing secret** (`whsec_...`).
+1. Complete Razorpay business verification and enable automatic capture.
+2. Create live API keys in the Razorpay dashboard.
+3. Add `https://api.yourstore.com/api/v1/payment/webhook` as a webhook endpoint
+   for captured and failed payment events, then save its signing secret.
 
 **What goes in backend `.env`:**
 ```
-PAYMENT_GATEWAY=stripe
-STRIPE_SECRET_KEY=sk_live_...
-STRIPE_PUBLISHABLE_KEY=pk_live_...
-STRIPE_WEBHOOK_SECRET=whsec_...
+PAYMENT_GATEWAY=razorpay
+RAZORPAY_KEY_ID=
+RAZORPAY_KEY_SECRET=
+RAZORPAY_WEBHOOK_SECRET=
 ```
 
-**Test first:** Stripe gives `sk_test_`/`pk_test_` keys too — use those + card
-number `4242 4242 4242 4242` to do a full fake purchase before going live.
+Use Razorpay test credentials for the complete UAT purchase/refund flow before
+switching to live keys. Stripe and Cashfree remain disabled for production launch
+until every order-retry and provider-refund path is complete.
 
 ---
 
-## 6. MSG91 — OTP Login SMS 🔴
+## 6. Phone Login Launch State 🔴
 
-**What it is:** Sends the "Your OTP is 123456" SMS when customers log in by phone.
-
-**Cost:** ~₹0.15–0.25 per SMS. **One-time DLT registration ~₹5,900**
-(an Indian-government requirement for sending SMS — MSG91 walks you through it).
-
-**⏰ Start this FIRST — DLT approval takes several days.**
-
-**Steps:**
-1. Sign up at msg91.com → complete KYC.
-2. Complete **DLT registration** (they guide you: register your business as
-   "Principal Entity" + register an OTP template like
-   *"Your ElectroMart OTP is ##OTP##"*).
-3. **Dashboard → Developers → API Keys** → copy the Auth Key.
-4. **OTP → Templates** → copy your approved Template ID.
-
-**What goes in backend `.env`:**
-```
-OTP_SERVICE=msg91
-MSG91_AUTH_KEY=your-auth-key
-MSG91_TEMPLATE_ID=your-template-id
-```
+Phone OTP login stays disabled for launch through `phone_login_enabled=false`.
+Do not set `OTP_SERVICE=mock` in production and do not enable phone login until
+a real OTP delivery path has passed UAT.
 
 ---
 
@@ -491,7 +462,7 @@ STORE_URL=https://yourstore.com
 ### Per-order variable
 | Item | Cost |
 |---|---|
-| Stripe fee on the advance | ~2% + GST of amount charged |
+| Razorpay fee on the advance | Confirm the live account rate before launch |
 | OTP SMS | ~₹0.20 per login |
 | Shipping (500g surface) | ~₹40–90 |
 | COD collection fee | ~₹40–50 or ~1.5–2% of COD amount |
@@ -506,10 +477,10 @@ Atlas M10). Your ad spend will likely exceed all infrastructure costs combined.
 
 ## 16. Recommended Order of Doing Things
 
-1. **Week 1 (slow approvals — start first):** MSG91 DLT ⏰ · GST registration ⏰ · Stripe signup & activation ⏰
+1. **Week 1 (slow approvals — start first):** GST registration ⏰ · Razorpay activation ⏰
 2. **Day 1–2 (fast):** Domain + Cloudflare · MongoDB Atlas · Upstash · AWS S3+IAM · Google OAuth · Zoho Mail · Meta Pixel · GA4
 3. **Deploy:** VPS + backend `.env` · Vercel for both frontends
-4. **Verify with test keys:** full purchase with Stripe test card `4242...` → invoice downloads → emails arrive → admin sees order
+4. **Verify with test keys:** full Razorpay test purchase and refund → invoice downloads → notifications arrive → admin sees order
 5. **First real shipment:** book via admin → we verify the Shipmozo field mapping together
 6. **Flip to live keys** → place one real ₹1 order yourself → launch 🚀
 

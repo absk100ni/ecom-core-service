@@ -10,7 +10,9 @@ import (
 
 	"ecom-core-service/internal/models"
 
+	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
@@ -25,6 +27,7 @@ func (h *Handler) StartTrackingPoller(ctx context.Context) {
 		return
 	}
 	go func() {
+		h.syncPushedOrders(ctx)
 		h.pollTrackingBatch(ctx)
 		ticker := time.NewTicker(trackingWakeInterval)
 		defer ticker.Stop()
@@ -33,11 +36,137 @@ func (h *Handler) StartTrackingPoller(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				h.syncPushedOrders(ctx)
 				h.pollTrackingBatch(ctx)
 			}
 		}
 	}()
 	log.Info("TRACK_POLLER", "Started", "wake_minutes", int(trackingWakeInterval.Minutes()), "batch_size", trackingBatchSize, "concurrency", trackingConcurrency)
+}
+
+func (h *Handler) syncPushedOrders(parent context.Context) {
+	ctx, cancel := context.WithTimeout(parent, 90*time.Second)
+	defer cancel()
+	now := time.Now()
+	filter := bson.M{
+		"shipmozo_order_id":                bson.M{"$type": "string", "$ne": ""},
+		"shipment_id":                      bson.M{"$in": []interface{}{"", nil}},
+		"status":                           "processing",
+		"shipment_reconciliation_required": bson.M{"$ne": true},
+		"$or":                              []bson.M{{"shipmozo_sync_at": bson.M{"$lte": now}}, {"shipmozo_sync_at": bson.M{"$exists": false}}},
+	}
+	cursor, err := h.db.Collection("orders").Find(ctx, filter, options.Find().SetSort(bson.D{{Key: "shipmozo_sync_at", Value: 1}}).SetLimit(trackingBatchSize))
+	if err != nil {
+		log.Error("ORDER_SYNC", "Failed to query pushed Shipmozo orders", "err", err)
+		return
+	}
+	var orders []models.Order
+	if err := cursor.All(ctx, &orders); err != nil {
+		cursor.Close(ctx)
+		return
+	}
+	cursor.Close(ctx)
+	sem := make(chan struct{}, trackingConcurrency)
+	var wg sync.WaitGroup
+	for _, order := range orders {
+		order := order
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			h.syncPushedOrder(parent, &order)
+		}()
+	}
+	wg.Wait()
+}
+
+func (h *Handler) syncPushedOrder(parent context.Context, order *models.Order) {
+	now := time.Now()
+	claim, err := h.db.Collection("orders").UpdateOne(parent, bson.M{
+		"_id": order.ID, "shipment_id": bson.M{"$in": []interface{}{"", nil}},
+		"$or": []bson.M{{"shipmozo_sync_lease_until": bson.M{"$lt": now}}, {"shipmozo_sync_lease_until": bson.M{"$exists": false}}},
+	}, bson.M{"$set": bson.M{"shipmozo_sync_lease_until": now.Add(2 * time.Minute)}})
+	if err != nil || claim.MatchedCount == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+	defer cancel()
+	detail, detailErr := h.provider.GetOrderDetail(ctx, order.ShipmozoOrderID)
+	if detailErr != nil {
+		_, _ = h.db.Collection("orders").UpdateOne(parent, bson.M{"_id": order.ID}, bson.M{
+			"$set": bson.M{"shipmozo_sync_at": now.Add(trackingBackoff(1)), "updated_at": now},
+			"$inc": bson.M{"shipmozo_sync_failures": 1}, "$unset": bson.M{"shipmozo_sync_lease_until": ""},
+		})
+		log.Warn("ORDER_SYNC", "Shipmozo order detail lookup failed", "order_id", order.ID, "err", detailErr)
+		return
+	}
+	providerStatus := strings.ToLower(strings.TrimSpace(detail.Status))
+	if !strings.Contains(providerStatus, "cancel") {
+		providerTotalMatches := detail.OrderTotalPaise > 0 &&
+			(detail.OrderTotalPaise == order.Total || detail.OrderTotalPaise+detail.ShippingChargesPaise == order.Total)
+		if !providerTotalMatches || detail.CollectableAmountPaise != order.CODAmount {
+			_, _ = h.db.Collection("orders").UpdateOne(parent, bson.M{"_id": order.ID}, bson.M{
+				"$set": bson.M{
+					"shipment_reconciliation_required": true,
+					"shipment_reconciliation_error":    "Shipmozo order total or collectable COD does not match the local order",
+					"shipmozo_provider_order_total":    detail.OrderTotalPaise,
+					"shipmozo_provider_shipping":       detail.ShippingChargesPaise,
+					"shipmozo_provider_collectable":    detail.CollectableAmountPaise,
+					"updated_at":                       now,
+				},
+				"$unset": bson.M{"shipmozo_sync_lease_until": ""},
+			})
+			log.Error("ORDER_SYNC", "Shipmozo financial values do not match local order", "order_id", order.ID)
+			return
+		}
+	}
+	if strings.Contains(providerStatus, "cancel") {
+		_, _ = h.db.Collection("orders").UpdateOne(parent, bson.M{"_id": order.ID}, bson.M{
+			"$set":   bson.M{"shipmozo_push_status": "cancelled", "updated_at": now},
+			"$unset": bson.M{"shipmozo_sync_lease_until": "", "shipmozo_sync_at": ""},
+		})
+		return
+	}
+	if strings.TrimSpace(detail.AWB) == "" {
+		status := providerStatus
+		if status == "" || status == "new" {
+			status = "awaiting_courier"
+		}
+		_, _ = h.db.Collection("orders").UpdateOne(parent, bson.M{"_id": order.ID}, bson.M{
+			"$set":   bson.M{"shipmozo_push_status": status, "shipmozo_sync_at": now.Add(10 * time.Minute), "shipmozo_sync_failures": 0, "updated_at": now},
+			"$unset": bson.M{"shipmozo_sync_lease_until": ""},
+		})
+		return
+	}
+
+	status, terminal := normalizeProviderStatus(detail.Status)
+	if status == "" {
+		status = "booked"
+	}
+	shipment := models.Shipment{
+		ID: uuid.NewString(), OrderID: order.ID, Provider: "shipmozo", AWB: detail.AWB,
+		CourierName: detail.CourierName, Status: status, ProviderStatus: detail.Status,
+		NextTrackingPollAt: now, TrackingTerminal: terminal, CreatedAt: now, UpdatedAt: now,
+	}
+	_, insertErr := h.db.Collection("shipments").InsertOne(parent, shipment)
+	if insertErr != nil && !mongo.IsDuplicateKeyError(insertErr) {
+		_, _ = h.db.Collection("orders").UpdateOne(parent, bson.M{"_id": order.ID}, bson.M{"$set": bson.M{
+			"shipment_reconciliation_required": true, "shipment_reconciliation_error": insertErr.Error(), "updated_at": now,
+		}})
+		return
+	}
+	if mongo.IsDuplicateKeyError(insertErr) {
+		if findErr := h.db.Collection("shipments").FindOne(parent, bson.M{"order_id": order.ID}).Decode(&shipment); findErr != nil {
+			return
+		}
+	}
+	_, _ = h.db.Collection("orders").UpdateOne(parent, bson.M{"_id": order.ID}, bson.M{
+		"$set":   bson.M{"shipment_id": shipment.ID, "tracking_id": shipment.AWB, "shipmozo_push_status": "courier_assigned", "updated_at": now},
+		"$unset": bson.M{"shipmozo_sync_lease_until": "", "shipmozo_sync_at": ""},
+	})
+	h.updateOrderFromTracking(parent, order.ID, status, now)
+	log.Info("ORDER_SYNC", "Imported manual Shipmozo courier assignment", "order_id", order.ID, "awb", shipment.AWB)
 }
 
 func (h *Handler) pollTrackingBatch(parent context.Context) {
@@ -95,6 +224,10 @@ func (h *Handler) pollShipment(parent context.Context, shipment *models.Shipment
 		h.recordTrackingFailure(parent, shipment, trackErr)
 		return
 	}
+	_, _ = h.db.Collection("ops_anomalies").UpdateOne(parent,
+		bson.M{"_id": "OPS_TRACKING_POLL_FAILED:" + shipment.ID, "active": true},
+		bson.M{"$set": bson.M{"active": false, "resolved_at": now}},
+	)
 	status, terminal := normalizeProviderStatus(snapshot.CurrentStatus)
 	events := mergeTrackingEvents(shipment.Events, snapshot.Events)
 	next := now.Add(withJitter(trackingInterval(status)))
@@ -139,6 +272,11 @@ func (h *Handler) updateOrderFromTracking(ctx context.Context, orderID, status s
 		// cancelled. Record the confirmation, then let the normal cancellation
 		// path release stock/coupons and initiate any refund.
 		set["shipmozo_push_status"] = "cancelled"
+	case "delivery_failed", "rto_in_transit":
+		set["status"] = status
+	case "rto_delivered":
+		set["status"] = status
+		set["rto_received_at"] = now
 	default:
 		return
 	}
