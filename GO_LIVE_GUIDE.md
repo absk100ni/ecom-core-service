@@ -9,6 +9,11 @@
 
 ---
 
+> **Final checklist:** once every service below is set up, work through
+> [`LAUNCH_READINESS.md`](LAUNCH_READINESS.md). It lists every Railway and
+> Vercel variable by name, the provider webhooks/origins, and the live
+> rehearsal to run before taking real orders.
+
 ## 0. The Big Picture
 
 Your store is 3 applications:
