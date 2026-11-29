@@ -14,16 +14,10 @@ func TestValidateTransition_AllowedPaths(t *testing.T) {
 		from string
 		to   string
 	}{
-		{"placed", "confirmed"},
 		{"placed", "cancelled"},
 		{"placed", "expired"},
-		{"confirmed", "processing"},
 		{"confirmed", "cancelled"},
-		{"processing", "shipped"},
 		{"processing", "cancelled"},
-		{"shipped", "out_for_delivery"},
-		{"shipped", "delivered"},
-		{"out_for_delivery", "delivered"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.from+"->"+tt.to, func(t *testing.T) {
@@ -52,6 +46,12 @@ func TestValidateTransition_IllegalPaths(t *testing.T) {
 		{"shipped", "confirmed"},
 		{"shipped", "cancelled"}, // no cancel after shipped
 		{"confirmed", "placed"},
+		{"placed", "confirmed"},
+		{"confirmed", "processing"},
+		{"processing", "shipped"},
+		{"shipped", "out_for_delivery"},
+		{"shipped", "delivered"},
+		{"out_for_delivery", "delivered"},
 		{"processing", "placed"},
 		{"processing", "confirmed"},
 	}
@@ -62,7 +62,7 @@ func TestValidateTransition_IllegalPaths(t *testing.T) {
 				t.Errorf("expected %s->%s to be rejected", tt.from, tt.to)
 			}
 			// For non-terminal states, should return allowed alternatives
-			if tt.from != "cancelled" && tt.from != "expired" && tt.from != "returned" && tt.from != "delivered" {
+			if tt.from != "cancelled" && tt.from != "expired" && tt.from != "returned" && tt.from != "delivered" && tt.from != "shipped" && tt.from != "out_for_delivery" {
 				if len(nextStates) == 0 {
 					t.Errorf("expected non-empty allowed states for %s", tt.from)
 				}
@@ -72,7 +72,7 @@ func TestValidateTransition_IllegalPaths(t *testing.T) {
 }
 
 func TestValidateTransition_TerminalStates(t *testing.T) {
-	terminal := []string{"cancelled", "expired", "returned", "delivered"}
+	terminal := []string{"cancelled", "expired", "returned", "delivered", "shipped", "out_for_delivery"}
 	for _, status := range terminal {
 		t.Run("from_"+status, func(t *testing.T) {
 			// Nothing should be allowed out of terminal states
@@ -256,18 +256,12 @@ func validateCoupon(couponType string, value, maxDiscount int) string {
 
 // ==================== P1-1: DeliveredAt Test ====================
 
-func TestDeliveredAtSetOnTransition(t *testing.T) {
-	// Verify the state machine allows the delivered transition
-	ok, _ := ValidateTransition("shipped", "delivered")
-	if !ok {
-		t.Fatal("shipped -> delivered should be allowed")
+func TestDeliveryTransitionsAreProviderOwned(t *testing.T) {
+	for _, transition := range [][2]string{{"shipped", "delivered"}, {"out_for_delivery", "delivered"}} {
+		if ok, _ := ValidateTransition(transition[0], transition[1]); ok {
+			t.Fatalf("manual transition %s -> %s must be blocked; Shipmozo tracking owns delivery state", transition[0], transition[1])
+		}
 	}
-	ok, _ = ValidateTransition("out_for_delivery", "delivered")
-	if !ok {
-		t.Fatal("out_for_delivery -> delivered should be allowed")
-	}
-	// The actual delivered_at set is tested via the UpdateStatus handler
-	// (would need HTTP test), but this validates the state machine allows it
 }
 
 // ==================== P0-2: Coupon Release Idempotency Test ====================

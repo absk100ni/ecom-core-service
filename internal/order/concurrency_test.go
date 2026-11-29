@@ -169,6 +169,27 @@ func TestLegacyIdempotencyOrderIsBackfilledOnlyForOwner(t *testing.T) {
 	}
 }
 
+func TestCompletedReturnValueCapsRefundToReturnedLines(t *testing.T) {
+	db := concurrencyDB(t)
+	ctx := context.Background()
+	order := models.Order{ID: "return-value-order", Subtotal: 20000, Discount: 2000, Total: 18000, Items: []models.OrderItem{{ProductID: "p1", Quantity: 2, Price: 10000}}, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	if _, err := db.Collection("orders").InsertOne(ctx, order); err != nil {
+		t.Fatal(err)
+	}
+	request := models.ReturnRequest{ID: "completed-return", OrderID: order.ID, Type: "return", Status: "completed", Items: []models.ReturnItem{{ProductID: "p1", Qty: 1}}, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	if _, err := db.Collection("return_requests").InsertOne(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	handler := &Handler{db: db, cfg: &config.Config{}}
+	value, found, err := handler.completedReturnValue(ctx, &order)
+	if err != nil || !found {
+		t.Fatalf("completedReturnValue found=%v err=%v", found, err)
+	}
+	if value != 9000 {
+		t.Fatalf("return value=%d, want 9000", value)
+	}
+}
+
 func TestZeroAdvancePartialPlanIsRejected(t *testing.T) {
 	db := concurrencyDB(t)
 	ctx := context.Background()

@@ -6,30 +6,25 @@ import "strings"
 // Key = current status, Value = set of allowed next statuses.
 var AllowedTransitions = map[string]map[string]bool{
 	"placed": {
-		"confirmed": true,
 		"cancelled": true,
 		"expired":   true, // system only (sweeper)
 		"abandoned": true, // system only (payment dismissed/failed)
 	},
 	"pending_payment": {
-		"confirmed": true,
 		"cancelled": true,
 		"expired":   true,
 	},
 	"confirmed": {
-		"processing": true,
-		"cancelled":  true,
+		"cancelled": true,
 	},
 	"processing": {
-		"shipped":   true,
 		"cancelled": true,
 	},
 	"shipped": {
-		"out_for_delivery": true,
-		"delivered":        true, // direct jump allowed (some couriers skip OFD)
+		// provider-owned terminal progression
 	},
 	"out_for_delivery": {
-		"delivered": true,
+		// provider-owned terminal progression
 	},
 	"delivered": {
 		// terminal; item-level return requests own inventory disposition

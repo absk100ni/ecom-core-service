@@ -355,6 +355,7 @@ func main() {
 		adminGroup.GET("/orders/:id", orderH.Get) // admin scope via is_admin ctx key
 		adminGroup.PUT("/order/:id/status", orderH.UpdateStatus)
 		adminGroup.POST("/order/:id/refund", orderH.ProcessRefund) // legacy route
+		adminGroup.GET("/orders/:id/refund-eligibility", orderH.RefundEligibility)
 		adminGroup.POST("/orders/:id/refund", orderH.ProcessRefund)
 		adminGroup.POST("/orders/:id/cod-refund", orderH.RecordCODRefund)
 		adminGroup.POST("/orders/:id/reconcile-credit-note", orderH.ReconcileCreditNote)
