@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"ecom-core-service/internal/config"
@@ -371,5 +372,95 @@ func (h *Handler) completeReturn(ctx context.Context, current *models.ReturnRequ
 		}
 		return nil, nil
 	})
+	// Local development can use standalone MongoDB. Production must retain the
+	// all-or-nothing transaction requirement and fail if its topology is unsafe.
+	if err != nil && h.cfg.Environment != "production" && returnTransactionUnavailable(err) {
+		return h.completeReturnCompensating(ctx, current, restocked, adminNote)
+	}
 	return err
+}
+
+func returnTransactionUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "transaction numbers are only allowed on a replica set member or mongos") ||
+		strings.Contains(message, "transactions are not supported") ||
+		strings.Contains(message, "does not support transactions")
+}
+
+func (h *Handler) completeReturnCompensating(ctx context.Context, current *models.ReturnRequest, restocked []models.ReturnItem, adminNote string) error {
+	claim, err := h.db.Collection("return_requests").UpdateOne(ctx,
+		bson.M{"_id": current.ID, "status": "approved", "inventory_reconciled": bson.M{"$ne": true}, "inventory_reconciling": bson.M{"$ne": true}},
+		bson.M{"$set": bson.M{"inventory_reconciling": true, "updated_at": time.Now()}},
+	)
+	if err != nil || claim.MatchedCount == 0 {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("return request changed while completing")
+	}
+	restored := make([]models.ReturnItem, 0, len(restocked))
+	rollback := func() error {
+		var rollbackErr error
+		for _, item := range restored {
+			filter := bson.M{"_id": item.ProductID}
+			increment := bson.M{"stock": -item.Qty}
+			updateOptions := options.Update()
+			if item.VariantID != "" {
+				filter["variants"] = bson.M{"$elemMatch": bson.M{"id": item.VariantID}}
+				increment["variants.$[variant].stock"] = -item.Qty
+				updateOptions.SetArrayFilters(options.ArrayFilters{Filters: []interface{}{bson.M{"variant.id": item.VariantID}}})
+			}
+			result, itemErr := h.db.Collection("products").UpdateOne(ctx, filter, bson.M{"$inc": increment}, updateOptions)
+			if itemErr != nil || result.MatchedCount == 0 {
+				rollbackErr = fmt.Errorf("return restock rollback failed for %s", item.ProductID)
+			}
+		}
+		return rollbackErr
+	}
+	for _, item := range restocked {
+		filter := bson.M{"_id": item.ProductID}
+		increment := bson.M{"stock": item.Qty}
+		updateOptions := options.Update()
+		if item.VariantID != "" {
+			filter["variants"] = bson.M{"$elemMatch": bson.M{"id": item.VariantID}}
+			increment["variants.$[variant].stock"] = item.Qty
+			updateOptions.SetArrayFilters(options.ArrayFilters{Filters: []interface{}{bson.M{"variant.id": item.VariantID}}})
+		}
+		result, itemErr := h.db.Collection("products").UpdateOne(ctx, filter, bson.M{"$inc": increment}, updateOptions)
+		if itemErr != nil || result.MatchedCount == 0 {
+			rollbackErr := rollback()
+			_, _ = h.db.Collection("return_requests").UpdateOne(ctx, bson.M{"_id": current.ID}, bson.M{"$unset": bson.M{"inventory_reconciling": ""}})
+			if rollbackErr != nil {
+				return rollbackErr
+			}
+			if itemErr != nil {
+				return itemErr
+			}
+			return fmt.Errorf("product or variant %s/%s was not found for restock", item.ProductID, item.VariantID)
+		}
+		restored = append(restored, item)
+	}
+	set := bson.M{"status": "completed", "restocked_items": restocked, "inventory_reconciled": true, "updated_at": time.Now()}
+	if adminNote != "" {
+		set["admin_note"] = adminNote
+	}
+	result, updateErr := h.db.Collection("return_requests").UpdateOne(ctx,
+		bson.M{"_id": current.ID, "status": "approved", "inventory_reconciling": true},
+		bson.M{"$set": set, "$unset": bson.M{"inventory_reconciling": ""}},
+	)
+	if updateErr != nil || result.MatchedCount == 0 {
+		rollbackErr := rollback()
+		_, _ = h.db.Collection("return_requests").UpdateOne(ctx, bson.M{"_id": current.ID}, bson.M{"$unset": bson.M{"inventory_reconciling": ""}})
+		if rollbackErr != nil {
+			return rollbackErr
+		}
+		if updateErr != nil {
+			return updateErr
+		}
+		return fmt.Errorf("return request changed while completing")
+	}
+	return nil
 }

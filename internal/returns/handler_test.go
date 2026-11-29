@@ -1,6 +1,7 @@
 package returns
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -123,5 +124,26 @@ func TestValidReturnTransition(t *testing.T) {
 		if got := validReturnTransition(test.current, test.next); got != test.valid {
 			t.Errorf("validReturnTransition(%q, %q) = %v, want %v", test.current, test.next, got, test.valid)
 		}
+	}
+}
+
+func TestReturnTransactionUnavailable(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"standalone mongo", fmt.Errorf("Transaction numbers are only allowed on a replica set member or mongos"), true},
+		{"unsupported transactions", fmt.Errorf("deployment does not support transactions"), true},
+		{"replica set outage", fmt.Errorf("server selection failed: replica set has no primary"), false},
+		{"ordinary write failure", fmt.Errorf("connection reset by peer"), false},
+		{"nil", nil, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := returnTransactionUnavailable(test.err); got != test.want {
+				t.Fatalf("returnTransactionUnavailable(%v) = %v, want %v", test.err, got, test.want)
+			}
+		})
 	}
 }
