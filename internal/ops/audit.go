@@ -45,6 +45,7 @@ var auditRoutes = map[string]auditRoute{
 	"POST /api/v1/admin/orders/:id/refund":                {"order.refund", "order", "orders"},
 	"POST /api/v1/admin/orders/:id/cod-refund":            {"order.cod_refund", "order", "orders"},
 	"POST /api/v1/admin/orders/:id/reconcile-credit-note": {"order.credit_note_reconcile", "order", "orders"},
+	"POST /api/v1/admin/orders/:id/reconcile-refund":      {"order.refund_reconcile", "order", "orders"},
 	"POST /api/v1/admin/orders/:id/push-shipmozo":         {"shipment.push", "order", "orders"},
 	"POST /api/v1/admin/coupons":                          {"coupon.create", "coupon", "coupons"},
 	"PUT /api/v1/admin/coupons/:id":                       {"coupon.update", "coupon", "coupons"},

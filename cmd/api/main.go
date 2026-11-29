@@ -359,6 +359,7 @@ func main() {
 		adminGroup.POST("/orders/:id/refund", orderH.ProcessRefund)
 		adminGroup.POST("/orders/:id/cod-refund", orderH.RecordCODRefund)
 		adminGroup.POST("/orders/:id/reconcile-credit-note", orderH.ReconcileCreditNote)
+		adminGroup.POST("/orders/:id/reconcile-refund", orderH.ReconcileRefund)
 		adminGroup.POST("/orders/:id/push-shipmozo", shippingH.PushOrder)
 
 		adminGroup.POST("/coupons", couponH.Create)

@@ -2,6 +2,7 @@ package coupon
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -26,11 +27,73 @@ type Handler struct{ db *mongo.Database }
 
 func NewHandler(db *mongo.Database) *Handler { return &Handler{db: db} }
 
+// couponInput is the admin write shape. expires_at is a string so the admin UI
+// can send either an RFC3339 timestamp or a plain YYYY-MM-DD date; a date is
+// treated as valid through the end of that day in Indian Standard Time.
+type couponInput struct {
+	Code        *string `json:"code"`
+	Type        *string `json:"type"`
+	Value       *int    `json:"value"`
+	MinOrder    *int    `json:"min_order"`
+	MaxDiscount *int    `json:"max_discount"`
+	UsageLimit  *int    `json:"usage_limit"`
+	IsActive    *bool   `json:"is_active"`
+	Description *string `json:"description"`
+	ExpiresAt   *string `json:"expires_at"`
+}
+
+var couponExpiryZone = time.FixedZone("IST", 5*3600+30*60)
+
+// parseCouponExpiry accepts RFC3339 or YYYY-MM-DD. An empty value returns the
+// zero time so callers can apply their default.
+func parseCouponExpiry(raw string) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, nil
+	}
+	if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+		return parsed, nil
+	}
+	if parsed, err := time.ParseInLocation("2006-01-02", raw, couponExpiryZone); err == nil {
+		return parsed.Add(24*time.Hour - time.Second), nil
+	}
+	return time.Time{}, fmt.Errorf("expires_at must be an RFC3339 timestamp or a YYYY-MM-DD date")
+}
+
 // Create — POST /admin/coupons
 func (h *Handler) Create(c *gin.Context) {
-	var coupon models.Coupon
-	if err := c.ShouldBindJSON(&coupon); err != nil {
+	var input couponInput
+	if err := c.ShouldBindJSON(&input); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid data", "details": err.Error()})
+		return
+	}
+	if input.Code == nil || strings.TrimSpace(*input.Code) == "" || input.Type == nil || input.Value == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "code, type and value are required"})
+		return
+	}
+	coupon := models.Coupon{Code: *input.Code, Type: *input.Type, Value: *input.Value}
+	if input.MinOrder != nil {
+		coupon.MinOrder = *input.MinOrder
+	}
+	if input.MaxDiscount != nil {
+		coupon.MaxDiscount = *input.MaxDiscount
+	}
+	if input.UsageLimit != nil {
+		coupon.UsageLimit = *input.UsageLimit
+	}
+	if input.Description != nil {
+		coupon.Description = *input.Description
+	}
+	if input.ExpiresAt != nil {
+		expires, err := parseCouponExpiry(*input.ExpiresAt)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		coupon.ExpiresAt = expires
+	}
+	if coupon.UsageLimit < 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Usage limit cannot be negative"})
 		return
 	}
 	if coupon.Type != "percentage" && coupon.Type != "fixed" {
@@ -57,6 +120,9 @@ func (h *Handler) Create(c *gin.Context) {
 	coupon.ID = uuid.New().String()
 	coupon.Code = strings.ToUpper(strings.TrimSpace(coupon.Code))
 	coupon.IsActive = true
+	if input.IsActive != nil {
+		coupon.IsActive = *input.IsActive
+	}
 	coupon.UsedCount = 0
 	coupon.CreatedAt = time.Now()
 	coupon.UpdatedAt = time.Now()
@@ -65,6 +131,10 @@ func (h *Handler) Create(c *gin.Context) {
 	}
 	if coupon.ExpiresAt.IsZero() {
 		coupon.ExpiresAt = time.Now().AddDate(0, 1, 0)
+	}
+	if !coupon.ExpiresAt.After(time.Now()) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Expiry must be in the future"})
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -130,52 +200,103 @@ func (h *Handler) Get(c *gin.Context) {
 
 // Update — PUT /admin/coupons/:id
 func (h *Handler) Update(c *gin.Context) {
-	var updates map[string]interface{}
-	if err := c.ShouldBindJSON(&updates); err != nil {
+	var input couponInput
+	if err := c.ShouldBindJSON(&input); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid data"})
 		return
-	}
-	updates["updated_at"] = time.Now()
-	delete(updates, "_id")
-	delete(updates, "id")
-	if code, ok := updates["code"].(string); ok {
-		updates["code"] = strings.ToUpper(strings.TrimSpace(code))
-	}
-
-	// P0-5c: Validate coupon update fields
-	if val, ok := updates["value"]; ok {
-		if v, ok := val.(float64); ok && v <= 0 {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Coupon value must be greater than 0"})
-			return
-		}
-	}
-	if t, ok := updates["type"]; ok {
-		if ts, ok := t.(string); ok && ts != "percentage" && ts != "fixed" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Type must be 'percentage' or 'fixed'"})
-			return
-		}
-	}
-	if val, ok := updates["value"]; ok {
-		if v, ok := val.(float64); ok {
-			if t, tok := updates["type"]; tok {
-				if ts, ok := t.(string); ok && ts == "percentage" && (v < 1 || v > 100) {
-					c.JSON(http.StatusBadRequest, gin.H{"error": "Percentage discount must be between 1 and 100"})
-					return
-				}
-			}
-		}
-	}
-	if md, ok := updates["max_discount"]; ok {
-		if v, ok := md.(float64); ok && v < 0 {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Max discount cannot be negative"})
-			return
-		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	result, err := h.db.Collection("coupons").UpdateOne(ctx, bson.M{"_id": c.Param("id")}, bson.M{"$set": updates})
+	var current models.Coupon
+	if err := h.db.Collection("coupons").FindOne(ctx, bson.M{"_id": c.Param("id")}).Decode(&current); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Coupon not found"})
+		return
+	}
+
+	// Validate against the merged result so a partial update cannot leave the
+	// coupon in a shape checkout would silently reject (string/null expiry,
+	// zero usage limit, percentage above 100).
+	next := current
+	updates := bson.M{"updated_at": time.Now()}
+	if input.Code != nil {
+		code := strings.ToUpper(strings.TrimSpace(*input.Code))
+		if code == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Coupon code is required"})
+			return
+		}
+		if code != current.Code {
+			duplicate, _ := h.db.Collection("coupons").CountDocuments(ctx, bson.M{"code": code, "_id": bson.M{"$ne": current.ID}})
+			if duplicate > 0 {
+				c.JSON(http.StatusConflict, gin.H{"error": "Coupon code already exists"})
+				return
+			}
+		}
+		next.Code, updates["code"] = code, code
+	}
+	if input.Type != nil {
+		next.Type, updates["type"] = *input.Type, *input.Type
+	}
+	if input.Value != nil {
+		next.Value, updates["value"] = *input.Value, *input.Value
+	}
+	if input.MinOrder != nil {
+		next.MinOrder, updates["min_order"] = *input.MinOrder, *input.MinOrder
+	}
+	if input.MaxDiscount != nil {
+		next.MaxDiscount, updates["max_discount"] = *input.MaxDiscount, *input.MaxDiscount
+	}
+	if input.UsageLimit != nil {
+		limit := *input.UsageLimit
+		if limit == 0 {
+			limit = current.UsageLimit // blank in the form means "leave unchanged"
+		}
+		next.UsageLimit, updates["usage_limit"] = limit, limit
+	}
+	if input.IsActive != nil {
+		next.IsActive, updates["is_active"] = *input.IsActive, *input.IsActive
+	}
+	if input.Description != nil {
+		next.Description, updates["description"] = *input.Description, *input.Description
+	}
+	if input.ExpiresAt != nil {
+		expires, err := parseCouponExpiry(*input.ExpiresAt)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		if !expires.IsZero() {
+			next.ExpiresAt, updates["expires_at"] = expires, expires
+		}
+	}
+
+	if next.Type != "percentage" && next.Type != "fixed" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Type must be 'percentage' or 'fixed'"})
+		return
+	}
+	if next.Value <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Coupon value must be greater than 0"})
+		return
+	}
+	if next.Type == "percentage" && (next.Value < 1 || next.Value > 100) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Percentage discount must be between 1 and 100"})
+		return
+	}
+	if next.MaxDiscount < 0 || next.MinOrder < 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Minimum order and max discount cannot be negative"})
+		return
+	}
+	if next.UsageLimit <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Usage limit must be greater than 0"})
+		return
+	}
+	if next.IsActive && !next.ExpiresAt.After(time.Now()) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "An active coupon needs an expiry in the future"})
+		return
+	}
+
+	result, err := h.db.Collection("coupons").UpdateOne(ctx, bson.M{"_id": current.ID}, bson.M{"$set": updates})
 	if err != nil || result.MatchedCount == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Coupon not found"})
 		return

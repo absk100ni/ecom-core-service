@@ -235,6 +235,9 @@ func (h *Handler) AdminList(c *gin.Context) {
 	if status := c.Query("status"); status != "" {
 		filter["status"] = status
 	}
+	if orderID := strings.TrimSpace(c.Query("order_id")); orderID != "" {
+		filter["order_id"] = orderID
+	}
 
 	opts := options.Find().SetSort(bson.D{{Key: "created_at", Value: -1}}).SetLimit(100)
 	cursor, err := h.db.Collection("return_requests").Find(ctx, filter, opts)
@@ -338,7 +341,7 @@ func (h *Handler) completeReturn(ctx context.Context, current *models.ReturnRequ
 	_, err = session.WithTransaction(ctx, func(sc mongo.SessionContext) (interface{}, error) {
 		for _, item := range restocked {
 			filter := bson.M{"_id": item.ProductID}
-			increment := bson.M{"stock": item.Qty}
+			increment := bson.M{"stock": item.Qty, "version": 1}
 			updateOptions := options.Update()
 			if item.VariantID != "" {
 				filter["variants"] = bson.M{"$elemMatch": bson.M{"id": item.VariantID}}
@@ -406,7 +409,7 @@ func (h *Handler) completeReturnCompensating(ctx context.Context, current *model
 		var rollbackErr error
 		for _, item := range restored {
 			filter := bson.M{"_id": item.ProductID}
-			increment := bson.M{"stock": -item.Qty}
+			increment := bson.M{"stock": -item.Qty, "version": 1}
 			updateOptions := options.Update()
 			if item.VariantID != "" {
 				filter["variants"] = bson.M{"$elemMatch": bson.M{"id": item.VariantID}}
@@ -422,7 +425,7 @@ func (h *Handler) completeReturnCompensating(ctx context.Context, current *model
 	}
 	for _, item := range restocked {
 		filter := bson.M{"_id": item.ProductID}
-		increment := bson.M{"stock": item.Qty}
+		increment := bson.M{"stock": item.Qty, "version": 1}
 		updateOptions := options.Update()
 		if item.VariantID != "" {
 			filter["variants"] = bson.M{"$elemMatch": bson.M{"id": item.VariantID}}

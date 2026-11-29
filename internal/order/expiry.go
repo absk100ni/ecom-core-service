@@ -204,10 +204,13 @@ func transactionUnavailable(err error) bool {
 	if err == nil {
 		return false
 	}
+	// Only topology errors from a standalone server qualify. A transient replica
+	// set outage must surface as a reconciliation obligation, not a silent
+	// fallback to the non-atomic compensating path.
 	message := strings.ToLower(err.Error())
-	return strings.Contains(message, "transaction numbers are only allowed") ||
-		strings.Contains(message, "does not support transactions") ||
-		strings.Contains(message, "replica set")
+	return strings.Contains(message, "transaction numbers are only allowed on a replica set member or mongos") ||
+		strings.Contains(message, "transactions are not supported") ||
+		strings.Contains(message, "does not support transactions")
 }
 
 func releaseStockCompensating(ctx context.Context, db *mongo.Database, order *models.Order) error {

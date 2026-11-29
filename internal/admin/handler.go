@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -132,7 +133,13 @@ func (h *Handler) ListUsers(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	cursor, err := h.db.Collection("users").Find(ctx, bson.M{})
+	// Decode through the typed model so the API exposes `id` (not the raw `_id`)
+	// and only the fields the model declares. Addresses are omitted from the
+	// listing because the customers table does not need them.
+	opts := options.Find().
+		SetSort(bson.D{{Key: "created_at", Value: -1}}).
+		SetProjection(bson.M{"_id": 1, "phone": 1, "email": 1, "name": 1, "is_admin": 1, "created_at": 1, "updated_at": 1})
+	cursor, err := h.db.Collection("users").Find(ctx, bson.M{}, opts)
 	if err != nil {
 		log.ErrorWithCode("USERS", errcodes.EDBQueryFailed.Code, "Failed to list users", "err", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to list users", "code": errcodes.EDBQueryFailed.Code})
@@ -140,14 +147,11 @@ func (h *Handler) ListUsers(c *gin.Context) {
 	}
 	defer cursor.Close(ctx)
 
-	var users []map[string]interface{}
+	users := make([]models.User, 0)
 	if err := cursor.All(ctx, &users); err != nil {
 		log.ErrorWithCode("USERS", errcodes.EDBQueryFailed.Code, "Cursor decode failed", "err", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to decode users", "code": errcodes.EDBQueryFailed.Code})
 		return
-	}
-	if users == nil {
-		users = []map[string]interface{}{}
 	}
 	c.JSON(http.StatusOK, gin.H{"users": users, "total": len(users)})
 }

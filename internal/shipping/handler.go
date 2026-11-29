@@ -379,35 +379,30 @@ func (h *Handler) Webhook(c *gin.Context) {
 		Timestamp:   ts,
 	}
 
-	// Update shipment status and append event
+	// Webhook events flow through the same normalization and order guard as the
+	// tracking poller, so a raw provider string never lands on the shipment and a
+	// cancelled/returned order is never moved by a late courier event.
+	status, terminal := normalizeProviderStatus(payload.CurrentStatus)
+	now := time.Now()
+	set := bson.M{"status": status, "provider_status": payload.CurrentStatus, "updated_at": now}
+	if terminal {
+		set["tracking_terminal"] = true
+	}
 	res, err := h.db.Collection("shipments").UpdateOne(ctx,
 		bson.M{"awb": payload.AWB},
-		bson.M{
-			"$set":  bson.M{"status": payload.CurrentStatus, "updated_at": time.Now()},
-			"$push": bson.M{"events": event},
-		})
+		bson.M{"$set": set, "$push": bson.M{"events": event}})
 	if err != nil {
 		log.ErrorWithCode("WEBHOOK", errcodes.EShipWebhookFailed.Code, "Failed to update shipment", "awb", payload.AWB, "err", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Update failed"})
 		return
 	}
-
-	// On delivered: update order + mark COD collected + set delivered_at
-	if payload.CurrentStatus == "delivered" && res.MatchedCount > 0 {
+	if res.MatchedCount > 0 {
 		var shipment models.Shipment
-		h.db.Collection("shipments").FindOne(ctx, bson.M{"awb": payload.AWB}).Decode(&shipment)
-		if shipment.OrderID != "" {
-			now := time.Now()
-			update := bson.M{"status": "delivered", "updated_at": now, "delivered_at": now}
-			// Mark COD collected if there was a COD amount
-			var order models.Order
-			if err := h.db.Collection("orders").FindOne(ctx, bson.M{"_id": shipment.OrderID}).Decode(&order); err == nil && order.CODAmount > 0 {
-				update["cod_collected"] = true
-			}
-			h.db.Collection("orders").UpdateOne(ctx, bson.M{"_id": shipment.OrderID}, bson.M{"$set": update})
+		if h.db.Collection("shipments").FindOne(ctx, bson.M{"awb": payload.AWB}).Decode(&shipment) == nil && shipment.OrderID != "" {
+			h.updateOrderFromTracking(ctx, shipment.OrderID, status, now)
 		}
 	}
 
-	log.Info("WEBHOOK", "Shipment status updated", "awb", payload.AWB, "status", payload.CurrentStatus, "matched", res.MatchedCount)
+	log.Info("WEBHOOK", "Shipment status updated", "awb", payload.AWB, "status", status, "matched", res.MatchedCount)
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
