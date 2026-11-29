@@ -52,12 +52,17 @@ type serviceabilityChecker interface {
 	IsServiceable(ctx context.Context, order *models.Order) (bool, error)
 }
 
+type creditNoteIssuer interface {
+	IssueCreditNote(ctx context.Context, order *models.Order, refundID string, amount int) error
+}
+
 type Handler struct {
 	db            *mongo.Database
 	cfg           *config.Config
 	useTxn        bool // true when the Mongo deployment supports multi-document transactions (replica set)
 	notifier      *notify.Notifier
 	shipping      serviceabilityChecker
+	creditNotes   creditNoteIssuer
 	refundPayment func(paymentID string, amount int) (string, error) // test hook; nil uses configured provider
 }
 
@@ -73,6 +78,11 @@ func (h *Handler) WithNotifier(n *notify.Notifier) *Handler { h.notifier = n; re
 // WithServiceabilityChecker makes the courier provider authoritative at checkout.
 func (h *Handler) WithServiceabilityChecker(checker serviceabilityChecker) *Handler {
 	h.shipping = checker
+	return h
+}
+
+func (h *Handler) WithCreditNoteIssuer(issuer creditNoteIssuer) *Handler {
+	h.creditNotes = issuer
 	return h
 }
 
@@ -891,11 +901,11 @@ func (h *Handler) UpdateStatus(c *gin.Context) {
 	// Re-fetch order after update for notifications
 	h.db.Collection("orders").FindOne(ctx, bson.M{"_id": id}).Decode(&order)
 
-	if req.Status == "cancelled" || req.Status == "returned" {
+	if req.Status == "cancelled" {
 		// Idempotent stock and coupon release
 		ReleaseStock(ctx, h.db, &order)
 		ReleaseCoupon(ctx, h.db, &order)
-		log.Info("UPDATE_STATUS", "Stock/coupon restored for cancelled/returned order", "order_id", id, "items", len(order.Items))
+		log.Info("UPDATE_STATUS", "Stock/coupon restored for cancelled order", "order_id", id, "items", len(order.Items))
 
 		// P1-2: Auto-refund for paid cancelled orders
 		if req.Status == "cancelled" && order.PaymentStatus == "refund_pending" && order.PaymentID != "" {
@@ -943,6 +953,10 @@ func (h *Handler) ProcessRefund(c *gin.Context) {
 		return
 	}
 
+	if order.CreditNoteReconciliationRequired {
+		c.JSON(http.StatusConflict, gin.H{"error": "Resolve the pending credit note before another refund", "code": errcodes.EOrdRefundFailed.Code})
+		return
+	}
 	if order.PaymentStatus != "paid" && order.PaymentStatus != "refund_pending" {
 		log.WarnWithCode("REFUND", errcodes.EOrdRefundFailed.Code, "Order not in refundable state", "order_id", id, "payment_status", order.PaymentStatus)
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Order payment is not in a refundable state", "code": errcodes.EOrdRefundFailed.Code})
@@ -978,6 +992,10 @@ func (h *Handler) ProcessRefund(c *gin.Context) {
 	}
 	if order.PaymentID == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "No gateway payment is recorded for this order", "code": errcodes.EOrdRefundFailed.Code})
+		return
+	}
+	if (order.Status == "delivered" || order.Status == "returned") && order.InvoiceNumber == "" {
+		c.JSON(http.StatusConflict, gin.H{"error": "Issue the tax invoice before refunding a delivered order so a credit note can be recorded", "code": errcodes.EOrdRefundFailed.Code})
 		return
 	}
 
@@ -1057,6 +1075,24 @@ func (h *Handler) ProcessRefund(c *gin.Context) {
 		return
 	}
 
+	if order.InvoiceNumber != "" {
+		if h.creditNotes == nil {
+			_, _ = h.db.Collection("orders").UpdateOne(context.Background(), bson.M{"_id": id}, bson.M{"$set": bson.M{"credit_note_reconciliation_required": true, "credit_note_reconciliation_error": "credit note issuer is unavailable", "credit_note_reconciliation_refund_id": refundID, "credit_note_reconciliation_amount": refundAmount, "updated_at": time.Now()}})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Refund processed but credit note reconciliation is required", "refund_id": refundID, "code": errcodes.EOrdRefundFailed.Code})
+			return
+		}
+		creditCtx, creditCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		creditErr := h.creditNotes.IssueCreditNote(creditCtx, &order, refundID, refundAmount)
+		creditCancel()
+		if creditErr != nil {
+			_, _ = h.db.Collection("orders").UpdateOne(context.Background(), bson.M{"_id": id}, bson.M{"$set": bson.M{"credit_note_reconciliation_required": true, "credit_note_reconciliation_error": creditErr.Error(), "credit_note_reconciliation_refund_id": refundID, "credit_note_reconciliation_amount": refundAmount, "updated_at": time.Now()}})
+			log.Error("REFUND", "Refund succeeded but credit note creation failed", "order_id", id, "refund_id", refundID, "err", creditErr)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Refund processed but credit note reconciliation is required", "refund_id": refundID, "code": errcodes.EOrdRefundFailed.Code})
+			return
+		}
+		_, _ = h.db.Collection("orders").UpdateOne(context.Background(), bson.M{"_id": id}, bson.M{"$unset": bson.M{"credit_note_reconciliation_required": "", "credit_note_reconciliation_error": "", "credit_note_reconciliation_refund_id": "", "credit_note_reconciliation_amount": ""}})
+	}
+
 	log.Info("REFUND", "Refund processed", "refund_id", refundID, "order_id", id, "order_number", order.OrderNumber, "amount", refundAmount)
 
 	go utils.SendSMS(order.ShippingAddress.Phone,
@@ -1072,6 +1108,104 @@ func (h *Handler) ProcessRefund(c *gin.Context) {
 	c.Set("audit_provider_reference", refundID)
 	c.Set("audit_reason", req.Notes)
 	c.JSON(http.StatusOK, gin.H{"message": "Refund processed", "refund_id": refundID, "refund_amount": refundAmount, "order_number": order.OrderNumber})
+}
+
+func (h *Handler) RecordCODRefund(c *gin.Context) {
+	id := c.Param("id")
+	var req struct {
+		Amount    int    `json:"amount" binding:"required,gt=0"`
+		Reference string `json:"reference" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || len(strings.TrimSpace(req.Reference)) > 100 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Positive amount and reimbursement reference are required"})
+		return
+	}
+	reference := strings.TrimSpace(req.Reference)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var order models.Order
+	if err := h.db.Collection("orders").FindOne(ctx, bson.M{"_id": id}).Decode(&order); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Order not found"})
+		return
+	}
+	if order.CreditNoteReconciliationRequired {
+		c.JSON(http.StatusConflict, gin.H{"error": "Resolve the pending credit note before recording another reimbursement"})
+		return
+	}
+	if !order.CODCollected || order.InvoiceNumber == "" {
+		c.JSON(http.StatusConflict, gin.H{"error": "Collected COD with an issued invoice is required before recording reimbursement"})
+		return
+	}
+	remaining := order.CODAmount - order.CODRefundAmount
+	if req.Amount > remaining {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "COD reimbursement exceeds the remaining collected COD", "remaining": remaining})
+		return
+	}
+	refundID := "cod:" + reference
+	now := time.Now()
+	paymentStatus := order.PaymentStatus
+	if order.RefundAmount+order.CODRefundAmount+req.Amount >= order.Total {
+		paymentStatus = "refunded"
+	}
+	filter := bson.M{"_id": id, "cod_refund_amount": order.CODRefundAmount, "credit_notes.refund_id": bson.M{"$ne": refundID}}
+	if order.CODRefundAmount == 0 {
+		filter = bson.M{"_id": id, "$or": []bson.M{{"cod_refund_amount": 0}, {"cod_refund_amount": bson.M{"$exists": false}}}, "credit_notes.refund_id": bson.M{"$ne": refundID}}
+	}
+	result, updateErr := h.db.Collection("orders").UpdateOne(ctx,
+		filter,
+		bson.M{
+			"$set":  bson.M{"cod_refund_amount": order.CODRefundAmount + req.Amount, "cod_refund_reference": reference, "payment_status": paymentStatus, "updated_at": now},
+			"$push": bson.M{"refunds": models.RefundRecord{RefundID: refundID, Amount: req.Amount, ProcessedAt: now}},
+		},
+	)
+	if updateErr != nil || result.MatchedCount == 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "COD reimbursement was already recorded or the order changed"})
+		return
+	}
+	if h.creditNotes == nil {
+		_, _ = h.db.Collection("orders").UpdateOne(context.Background(), bson.M{"_id": id}, bson.M{"$set": bson.M{"credit_note_reconciliation_required": true, "credit_note_reconciliation_error": "credit note issuer is unavailable", "credit_note_reconciliation_refund_id": refundID, "credit_note_reconciliation_amount": req.Amount, "updated_at": time.Now()}})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "COD reimbursement recorded but credit note reconciliation is required"})
+		return
+	}
+	order.CODRefundAmount += req.Amount
+	creditCtx, creditCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	creditErr := h.creditNotes.IssueCreditNote(creditCtx, &order, refundID, req.Amount)
+	creditCancel()
+	if creditErr != nil {
+		_, _ = h.db.Collection("orders").UpdateOne(context.Background(), bson.M{"_id": id}, bson.M{"$set": bson.M{"credit_note_reconciliation_required": true, "credit_note_reconciliation_error": creditErr.Error(), "credit_note_reconciliation_refund_id": refundID, "credit_note_reconciliation_amount": req.Amount, "updated_at": time.Now()}})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "COD reimbursement recorded but credit note reconciliation is required"})
+		return
+	}
+	_, _ = h.db.Collection("orders").UpdateOne(context.Background(), bson.M{"_id": id}, bson.M{"$unset": bson.M{"credit_note_reconciliation_required": "", "credit_note_reconciliation_error": "", "credit_note_reconciliation_refund_id": "", "credit_note_reconciliation_amount": ""}})
+	c.Set("audit_provider_reference", reference)
+	c.JSON(http.StatusOK, gin.H{"message": "COD reimbursement recorded", "amount": req.Amount, "reference": reference})
+}
+
+func (h *Handler) ReconcileCreditNote(c *gin.Context) {
+	id := c.Param("id")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var order models.Order
+	if err := h.db.Collection("orders").FindOne(ctx, bson.M{"_id": id, "credit_note_reconciliation_required": true}).Decode(&order); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "No credit note reconciliation is pending"})
+		return
+	}
+	refundID := order.CreditNoteReconciliationRefundID
+	refundAmount := order.CreditNoteReconciliationAmount
+	if (refundID == "" || refundAmount <= 0) && len(order.Refunds) > 0 {
+		refund := order.Refunds[len(order.Refunds)-1]
+		refundID, refundAmount = refund.RefundID, refund.Amount
+	}
+	if h.creditNotes == nil || order.InvoiceNumber == "" || refundID == "" || refundAmount <= 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "Credit note cannot be reconstructed from this order"})
+		return
+	}
+	if err := h.creditNotes.IssueCreditNote(ctx, &order, refundID, refundAmount); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Credit note reconciliation failed"})
+		return
+	}
+	_, _ = h.db.Collection("orders").UpdateOne(ctx, bson.M{"_id": id}, bson.M{"$unset": bson.M{"credit_note_reconciliation_required": "", "credit_note_reconciliation_error": "", "credit_note_reconciliation_refund_id": "", "credit_note_reconciliation_amount": ""}})
+	c.JSON(http.StatusOK, gin.H{"message": "Credit note reconciled", "refund_id": refundID})
 }
 
 // attemptAutoRefund claims the refund before contacting the provider. Any
@@ -1139,6 +1273,20 @@ func (h *Handler) attemptAutoRefund(ctx context.Context, order *models.Order, am
 		}})
 		log.Error("AUTO_REFUND", "Provider refund succeeded but order reconciliation failed", "order_id", order.ID, "refund_id", refundID, "err", updateErr)
 		return
+	}
+	if order.InvoiceNumber != "" {
+		if h.creditNotes == nil {
+			_, _ = h.db.Collection("orders").UpdateOne(context.Background(), bson.M{"_id": order.ID}, bson.M{"$set": bson.M{"credit_note_reconciliation_required": true, "credit_note_reconciliation_error": "credit note issuer is unavailable", "credit_note_reconciliation_refund_id": refundID, "credit_note_reconciliation_amount": amount, "updated_at": time.Now()}})
+			return
+		}
+		creditCtx, creditCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		creditErr := h.creditNotes.IssueCreditNote(creditCtx, order, refundID, amount)
+		creditCancel()
+		if creditErr != nil {
+			_, _ = h.db.Collection("orders").UpdateOne(context.Background(), bson.M{"_id": order.ID}, bson.M{"$set": bson.M{"credit_note_reconciliation_required": true, "credit_note_reconciliation_error": creditErr.Error(), "credit_note_reconciliation_refund_id": refundID, "credit_note_reconciliation_amount": amount, "updated_at": time.Now()}})
+			return
+		}
+		_, _ = h.db.Collection("orders").UpdateOne(context.Background(), bson.M{"_id": order.ID}, bson.M{"$unset": bson.M{"credit_note_reconciliation_required": "", "credit_note_reconciliation_error": "", "credit_note_reconciliation_refund_id": "", "credit_note_reconciliation_amount": ""}})
 	}
 	log.Info("AUTO_REFUND", "Refund processed", "order_id", order.ID, "refund_id", refundID, "amount", amount)
 }

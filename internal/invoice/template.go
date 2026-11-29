@@ -9,6 +9,19 @@ import (
 	"ecom-core-service/internal/models"
 )
 
+func (h *Handler) renderCreditNoteHTML(order *models.Order, note *models.CreditNote) string {
+	var sb strings.Builder
+	sb.WriteString(`<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Credit Note ` + html.EscapeString(note.Number) + `</title><style>body{font-family:Arial,sans-serif;max-width:900px;margin:0 auto;padding:24px;color:#222}table{width:100%;border-collapse:collapse;margin-top:20px}th,td{border:1px solid #ddd;padding:8px}th{background:#f5f5f5}.right{text-align:right}</style></head><body>`)
+	sb.WriteString(fmt.Sprintf(`<h1>GST CREDIT NOTE</h1><p><strong>%s</strong><br>%s<br>GSTIN: %s</p>`, html.EscapeString(h.cfg.BusinessLegalName), html.EscapeString(h.cfg.BusinessAddress), html.EscapeString(h.cfg.BusinessGSTIN)))
+	sb.WriteString(fmt.Sprintf(`<p><strong>Credit Note:</strong> %s<br><strong>Date:</strong> %s<br><strong>Original Invoice:</strong> %s<br><strong>Order:</strong> %s<br><strong>Refund Reference:</strong> %s</p>`, html.EscapeString(note.Number), note.Date.Format("02-Jan-2006"), html.EscapeString(note.InvoiceNumber), html.EscapeString(order.OrderNumber), html.EscapeString(note.RefundID)))
+	sb.WriteString(`<table><thead><tr><th>Description</th><th>HSN/SAC</th><th>GST %</th><th class="right">Taxable</th><th class="right">GST</th><th class="right">Total</th></tr></thead><tbody>`)
+	for _, line := range note.Lines {
+		sb.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%d%%</td><td class="right">₹%.2f</td><td class="right">₹%.2f</td><td class="right">₹%.2f</td></tr>`, html.EscapeString(line.Description), html.EscapeString(line.HSN), line.GSTRate, float64(line.TaxableValue)/100, float64(line.GSTAmount)/100, float64(line.LineTotal)/100))
+	}
+	sb.WriteString(fmt.Sprintf(`</tbody></table><h3 class="right">Credit Total: ₹%.2f</h3></body></html>`, float64(note.Amount)/100))
+	return sb.String()
+}
+
 func (h *Handler) renderInvoiceHTML(order *models.Order, lines []InvoiceLine, isIntra bool) string {
 	var sb strings.Builder
 

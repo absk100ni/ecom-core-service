@@ -77,7 +77,7 @@ func TestValidateReturnItems(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			items, err := validateReturnItems(orderItems, test.requested)
+			items, err := validateReturnItems(orderItems, test.requested, map[string]int{})
 			if (err != nil) != test.wantErr {
 				t.Fatalf("validateReturnItems() error = %v, wantErr %v", err, test.wantErr)
 			}
@@ -85,6 +85,24 @@ func TestValidateReturnItems(t *testing.T) {
 				t.Fatalf("validated %d items, want %d", len(items), len(test.requested))
 			}
 		})
+	}
+}
+
+func TestCompletedReturnQuantityCannotBeClaimedAgain(t *testing.T) {
+	orderItems := []models.OrderItem{{ProductID: "product-a", VariantID: "red", Quantity: 2}}
+	requested := []returnItemRequest{{ProductID: "product-a", VariantID: "red", Qty: 2, Reason: "second claim"}}
+	if _, err := validateReturnItems(orderItems, requested, map[string]int{"product-a\x00red": 1}); err == nil {
+		t.Fatal("expected cumulative completed return quantity to reduce the remaining allowance")
+	}
+}
+
+func TestValidateRestockItems(t *testing.T) {
+	returned := []models.ReturnItem{{ProductID: "product-a", VariantID: "red", Qty: 2, Reason: "return"}}
+	if _, err := validateRestockItems(returned, []restockItemRequest{{ProductID: "product-a", VariantID: "red", Qty: 1}}); err != nil {
+		t.Fatalf("valid partial restock rejected: %v", err)
+	}
+	if _, err := validateRestockItems(returned, []restockItemRequest{{ProductID: "product-a", VariantID: "red", Qty: 3}}); err == nil {
+		t.Fatal("restock above returned quantity should fail")
 	}
 }
 

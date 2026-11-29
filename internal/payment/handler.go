@@ -26,6 +26,7 @@ import (
 	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 var log = logger.New("PAYMENT", "TXN")
@@ -311,12 +312,31 @@ func (h *Handler) Create(c *gin.Context) {
 		return
 	}
 
+	// A process crash can leave the provider-creation claim behind. Never steal a
+	// stale claim because the provider may have accepted the request; convert it
+	// into an explicit reconciliation obligation instead.
+	lockCutoff := time.Now().Add(-10 * time.Minute)
+	staleClaim, _ := h.db.Collection("orders").UpdateOne(ctx, bson.M{
+		"_id": order.ID, "payment_creation_lock": true,
+		"payment_creation_started_at":     bson.M{"$lt": lockCutoff},
+		"payment_reconciliation_required": bson.M{"$ne": true},
+	}, bson.M{"$set": bson.M{
+		"payment_reconciliation_required": true,
+		"payment_reconciliation_error":    "stale payment creation claim; verify Razorpay before retrying",
+		"updated_at":                      time.Now(),
+	}})
+	if staleClaim != nil && staleClaim.ModifiedCount > 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "A previous payment attempt requires provider reconciliation", "code": errcodes.EPayCreateFailed.Code})
+		return
+	}
+
 	// Claim provider-side payment creation before making an external call. This
 	// prevents concurrent requests from creating multiple independently payable
 	// gateway orders for the same store order.
 	claimToken := uuid.NewString()
 	claim, claimErr := h.db.Collection("orders").UpdateOne(ctx, bson.M{
-		"_id": order.ID, "payment_creation_lock": bson.M{"$ne": true}, "payment_reconciliation_required": bson.M{"$ne": true},
+		"_id": order.ID, "status": "placed", "payment_status": "pending",
+		"payment_creation_lock": bson.M{"$ne": true}, "payment_reconciliation_required": bson.M{"$ne": true},
 	}, bson.M{"$set": bson.M{"payment_creation_lock": true, "payment_creation_token": claimToken, "payment_creation_started_at": time.Now()}})
 	if claimErr != nil || claim.MatchedCount == 0 {
 		c.JSON(http.StatusConflict, gin.H{"error": "Payment creation is already in progress or requires reconciliation", "code": errcodes.EPayCreateFailed.Code})
@@ -921,6 +941,41 @@ func (h *Handler) razorpayRefund(razorpayPaymentID string, amountPaise int) (str
 	return out.ID, nil
 }
 
+func (h *Handler) recordUnmatchedPaymentEvent(provider string, evidence providerPaymentEvidence) error {
+	if evidence.PaymentID == "" {
+		return fmt.Errorf("unmatched %s event has no payment id", provider)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	now := time.Now()
+	_, err := h.db.Collection("unmatched_payment_events").UpdateOne(ctx,
+		bson.M{"_id": provider + ":" + evidence.PaymentID},
+		bson.M{
+			"$setOnInsert": bson.M{"first_seen": now},
+			"$set": bson.M{
+				"provider": provider, "payment_id": evidence.PaymentID,
+				"provider_order_id": evidence.ProviderOrderID, "amount": evidence.Amount,
+				"currency": evidence.Currency, "status": evidence.Status,
+				"resolved": false, "last_seen": now,
+			},
+			"$inc": bson.M{"occurrences": 1},
+		}, options.Update().SetUpsert(true),
+	)
+	return err
+}
+
+func (h *Handler) resolveUnmatchedPaymentEvent(provider, paymentID string) {
+	if paymentID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, _ = h.db.Collection("unmatched_payment_events").UpdateOne(ctx,
+		bson.M{"_id": provider + ":" + paymentID, "resolved": false},
+		bson.M{"$set": bson.M{"resolved": true, "resolved_at": time.Now()}},
+	)
+}
+
 // Webhook — POST /payment/webhook (no auth — authenticated via gateway signature)
 //
 // Webhooks are unauthenticated at the network layer, so the gateway HMAC signature
@@ -1005,13 +1060,13 @@ func (h *Handler) stripeWebhook(c *gin.Context, body []byte) {
 			orderID := data.Object.Metadata["order_id"]
 			paymentID := data.Object.Metadata["payment_id"]
 			if orderID != "" {
+				evidence := providerPaymentEvidence{Provider: "stripe", PaymentID: data.Object.ID, ProviderOrderID: data.Object.ID, Amount: data.Object.Amount, Currency: data.Object.Currency, Status: data.Object.Status}
 				var p models.Payment
 				filter := bson.M{"order_id": orderID}
 				if paymentID != "" {
 					filter["_id"] = paymentID
 				}
 				if findErr := h.db.Collection("payments").FindOne(ctx, filter).Decode(&p); findErr == nil {
-					evidence := providerPaymentEvidence{Provider: "stripe", PaymentID: data.Object.ID, ProviderOrderID: data.Object.ID, Amount: data.Object.Amount, Currency: data.Object.Currency, Status: data.Object.Status}
 					if validationErr := validateProviderPayment(evidence, &p, "succeeded"); validationErr != nil {
 						h.recordPaymentValidationMismatch(&p, evidence, validationErr)
 						log.WarnWithCode("WEBHOOK", errcodes.EPayWebhookFailed.Code, "Stripe webhook payment validation failed", "order_id", p.OrderID, "reason", validationErr.Error())
@@ -1020,8 +1075,13 @@ func (h *Handler) stripeWebhook(c *gin.Context, body []byte) {
 							c.JSON(http.StatusInternalServerError, gin.H{"error": "Payment reconciliation failed"})
 							return
 						}
+						h.resolveUnmatchedPaymentEvent("stripe", data.Object.ID)
 						log.Info("WEBHOOK", "Stripe payment_intent.succeeded", "order_id", p.OrderID, "pi_id", data.Object.ID)
 					}
+				} else {
+					_ = h.recordUnmatchedPaymentEvent("stripe", evidence)
+					c.JSON(http.StatusInternalServerError, gin.H{"error": "Signed payment event is not yet matched locally"})
+					return
 				}
 			}
 		}
@@ -1089,9 +1149,9 @@ func (h *Handler) razorpayWebhook(c *gin.Context, body []byte) {
 				Status   string `json:"status"`
 			}
 			if json.Unmarshal(entityBytes, &entity) == nil && entity.OrderID != "" && entity.ID != "" {
+				evidence := providerPaymentEvidence{Provider: "razorpay", PaymentID: entity.ID, ProviderOrderID: entity.OrderID, Amount: entity.Amount, Currency: entity.Currency, Status: entity.Status}
 				var p models.Payment
 				if findErr := h.db.Collection("payments").FindOne(ctx, bson.M{"razorpay_order_id": entity.OrderID}).Decode(&p); findErr == nil {
-					evidence := providerPaymentEvidence{Provider: "razorpay", PaymentID: entity.ID, ProviderOrderID: entity.OrderID, Amount: entity.Amount, Currency: entity.Currency, Status: entity.Status}
 					if validationErr := validateProviderPayment(evidence, &p, "captured"); validationErr != nil {
 						h.recordPaymentValidationMismatch(&p, evidence, validationErr)
 						log.WarnWithCode("WEBHOOK", errcodes.EPayWebhookFailed.Code, "Razorpay webhook payment validation failed", "order_id", p.OrderID, "reason", validationErr.Error())
@@ -1100,8 +1160,13 @@ func (h *Handler) razorpayWebhook(c *gin.Context, body []byte) {
 							c.JSON(http.StatusInternalServerError, gin.H{"error": "Payment reconciliation failed"})
 							return
 						}
+						h.resolveUnmatchedPaymentEvent("razorpay", entity.ID)
 						log.Info("WEBHOOK", "Razorpay payment captured", "order_id", p.OrderID)
 					}
+				} else {
+					_ = h.recordUnmatchedPaymentEvent("razorpay", evidence)
+					c.JSON(http.StatusInternalServerError, gin.H{"error": "Signed payment event is not yet matched locally"})
+					return
 				}
 			}
 		}
@@ -1139,9 +1204,13 @@ func (h *Handler) cashfreeWebhook(c *gin.Context, body []byte) {
 
 	if eventType == "PAYMENT_SUCCESS_WEBHOOK" || eventType == "ORDER_PAID" {
 		if evidenceData.OrderID != "" {
+			eventPaymentID := evidenceData.PaymentID
+			if eventPaymentID == "" {
+				eventPaymentID = "cf_order_" + evidenceData.OrderID
+			}
+			evidence := providerPaymentEvidence{Provider: "cashfree", PaymentID: eventPaymentID, ProviderOrderID: evidenceData.OrderID, Amount: evidenceData.Amount, Currency: evidenceData.Currency, Status: evidenceData.Status}
 			var p models.Payment
 			if findErr := h.db.Collection("payments").FindOne(ctx, bson.M{"order_id": evidenceData.OrderID}).Decode(&p); findErr == nil {
-				evidence := providerPaymentEvidence{Provider: "cashfree", PaymentID: evidenceData.PaymentID, Amount: evidenceData.Amount, Currency: evidenceData.Currency, Status: evidenceData.Status}
 				if validationErr := validateProviderPayment(evidence, &p, "SUCCESS", "PAID"); validationErr != nil {
 					h.recordPaymentValidationMismatch(&p, evidence, validationErr)
 					log.WarnWithCode("WEBHOOK", errcodes.EPayWebhookFailed.Code, "Cashfree webhook payment validation failed", "order_id", p.OrderID, "reason", validationErr.Error())
@@ -1154,8 +1223,13 @@ func (h *Handler) cashfreeWebhook(c *gin.Context, body []byte) {
 						c.JSON(http.StatusInternalServerError, gin.H{"error": "Payment reconciliation failed"})
 						return
 					}
+					h.resolveUnmatchedPaymentEvent("cashfree", eventPaymentID)
 					log.Info("WEBHOOK", "Cashfree payment confirmed", "order_id", p.OrderID)
 				}
+			} else {
+				_ = h.recordUnmatchedPaymentEvent("cashfree", evidence)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "Signed payment event is not yet matched locally"})
+				return
 			}
 		}
 	}

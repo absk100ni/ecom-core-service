@@ -24,7 +24,6 @@ func TestValidateTransition_AllowedPaths(t *testing.T) {
 		{"shipped", "out_for_delivery"},
 		{"shipped", "delivered"},
 		{"out_for_delivery", "delivered"},
-		{"delivered", "returned"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.from+"->"+tt.to, func(t *testing.T) {
@@ -44,6 +43,7 @@ func TestValidateTransition_IllegalPaths(t *testing.T) {
 		{"delivered", "placed"},
 		{"delivered", "confirmed"},
 		{"delivered", "shipped"},
+		{"delivered", "returned"},
 		{"cancelled", "confirmed"},
 		{"cancelled", "placed"},
 		{"expired", "confirmed"},
@@ -62,7 +62,7 @@ func TestValidateTransition_IllegalPaths(t *testing.T) {
 				t.Errorf("expected %s->%s to be rejected", tt.from, tt.to)
 			}
 			// For non-terminal states, should return allowed alternatives
-			if tt.from != "cancelled" && tt.from != "expired" && tt.from != "returned" {
+			if tt.from != "cancelled" && tt.from != "expired" && tt.from != "returned" && tt.from != "delivered" {
 				if len(nextStates) == 0 {
 					t.Errorf("expected non-empty allowed states for %s", tt.from)
 				}
@@ -72,7 +72,7 @@ func TestValidateTransition_IllegalPaths(t *testing.T) {
 }
 
 func TestValidateTransition_TerminalStates(t *testing.T) {
-	terminal := []string{"cancelled", "expired", "returned"}
+	terminal := []string{"cancelled", "expired", "returned", "delivered"}
 	for _, status := range terminal {
 		t.Run("from_"+status, func(t *testing.T) {
 			// Nothing should be allowed out of terminal states

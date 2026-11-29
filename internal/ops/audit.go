@@ -32,24 +32,25 @@ type AuditEvent struct {
 type auditRoute struct{ action, resource, collection string }
 
 var auditRoutes = map[string]auditRoute{
-	"PUT /api/v1/admin/feature-flags/:key":        {"feature_flag.update", "feature_flag", "feature_flags"},
-	"POST /api/v1/admin/feature-flags":            {"feature_flag.create", "feature_flag", "feature_flags"},
-	"POST /api/v1/admin/products":                 {"product.create", "product", "products"},
-	"PUT /api/v1/admin/products/:id":              {"product.update", "product", "products"},
-	"DELETE /api/v1/admin/products/:id":           {"product.delete", "product", "products"},
-	"POST /api/v1/admin/categories":               {"category.create", "category", "categories"},
-	"PUT /api/v1/admin/categories/:id":            {"category.update", "category", "categories"},
-	"DELETE /api/v1/admin/categories/:id":         {"category.delete", "category", "categories"},
-	"PUT /api/v1/admin/order/:id/status":          {"order.status.update", "order", "orders"},
-	"POST /api/v1/admin/order/:id/refund":         {"order.refund", "order", "orders"},
-	"POST /api/v1/admin/orders/:id/refund":        {"order.refund", "order", "orders"},
-	"POST /api/v1/admin/orders/:id/push-shipmozo": {"shipment.push", "order", "orders"},
-	"POST /api/v1/admin/orders/:id/ship":          {"shipment.create", "order", "orders"},
-	"POST /api/v1/admin/coupons":                  {"coupon.create", "coupon", "coupons"},
-	"PUT /api/v1/admin/coupons/:id":               {"coupon.update", "coupon", "coupons"},
-	"DELETE /api/v1/admin/coupons/:id":            {"coupon.delete", "coupon", "coupons"},
-	"PUT /api/v1/admin/returns/:id":               {"return.update", "return_request", "return_requests"},
-	"PUT /api/v1/admin/reviews/:id/approve":       {"review.publish", "review", "reviews"},
+	"PUT /api/v1/admin/feature-flags/:key":                {"feature_flag.update", "feature_flag", "feature_flags"},
+	"POST /api/v1/admin/feature-flags":                    {"feature_flag.create", "feature_flag", "feature_flags"},
+	"POST /api/v1/admin/products":                         {"product.create", "product", "products"},
+	"PUT /api/v1/admin/products/:id":                      {"product.update", "product", "products"},
+	"DELETE /api/v1/admin/products/:id":                   {"product.delete", "product", "products"},
+	"POST /api/v1/admin/categories":                       {"category.create", "category", "categories"},
+	"PUT /api/v1/admin/categories/:id":                    {"category.update", "category", "categories"},
+	"DELETE /api/v1/admin/categories/:id":                 {"category.delete", "category", "categories"},
+	"PUT /api/v1/admin/order/:id/status":                  {"order.status.update", "order", "orders"},
+	"POST /api/v1/admin/order/:id/refund":                 {"order.refund", "order", "orders"},
+	"POST /api/v1/admin/orders/:id/refund":                {"order.refund", "order", "orders"},
+	"POST /api/v1/admin/orders/:id/cod-refund":            {"order.cod_refund", "order", "orders"},
+	"POST /api/v1/admin/orders/:id/reconcile-credit-note": {"order.credit_note_reconcile", "order", "orders"},
+	"POST /api/v1/admin/orders/:id/push-shipmozo":         {"shipment.push", "order", "orders"},
+	"POST /api/v1/admin/coupons":                          {"coupon.create", "coupon", "coupons"},
+	"PUT /api/v1/admin/coupons/:id":                       {"coupon.update", "coupon", "coupons"},
+	"DELETE /api/v1/admin/coupons/:id":                    {"coupon.delete", "coupon", "coupons"},
+	"PUT /api/v1/admin/returns/:id":                       {"return.update", "return_request", "return_requests"},
+	"PUT /api/v1/admin/reviews/:id/approve":               {"review.publish", "review", "reviews"},
 }
 
 func AuditMiddleware(db *mongo.Database) gin.HandlerFunc {
@@ -97,7 +98,7 @@ func safeSnapshot(parent context.Context, db *mongo.Database, collection, id str
 	case "coupons":
 		fields = bson.M{"_id": 1, "code": 1, "type": 1, "value": 1, "usage_limit": 1, "used_count": 1, "is_active": 1, "updated_at": 1}
 	case "orders":
-		fields = bson.M{"_id": 1, "order_number": 1, "status": 1, "payment_status": 1, "refund_amount": 1, "refund_requested_amount": 1, "shipment_id": 1, "tracking_id": 1, "updated_at": 1}
+		fields = bson.M{"_id": 1, "order_number": 1, "status": 1, "payment_status": 1, "refund_amount": 1, "cod_refund_amount": 1, "refund_requested_amount": 1, "shipment_id": 1, "tracking_id": 1, "credit_note_reconciliation_required": 1, "updated_at": 1}
 	case "return_requests":
 		fields = bson.M{"_id": 1, "order_id": 1, "type": 1, "status": 1, "updated_at": 1}
 	case "reviews":

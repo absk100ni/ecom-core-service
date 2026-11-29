@@ -29,6 +29,22 @@ func paymentIntegrationDB(t *testing.T) *mongo.Database {
 	return db
 }
 
+func TestUnmatchedPaymentEventIsPersisted(t *testing.T) {
+	db := paymentIntegrationDB(t)
+	handler := &Handler{db: db, cfg: &config.Config{}}
+	evidence := providerPaymentEvidence{Provider: "razorpay", PaymentID: "pay-missing", ProviderOrderID: "order-provider", Amount: 5000, Currency: "INR", Status: "captured"}
+	if err := handler.recordUnmatchedPaymentEvent("razorpay", evidence); err != nil {
+		t.Fatal(err)
+	}
+	var stored bson.M
+	if err := db.Collection("unmatched_payment_events").FindOne(context.Background(), bson.M{"_id": "razorpay:pay-missing", "resolved": false}).Decode(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored["amount"] != int32(5000) && stored["amount"] != int64(5000) {
+		t.Fatalf("unexpected stored event: %#v", stored)
+	}
+}
+
 func TestCapturedPaymentRetryRepairsPaymentRecord(t *testing.T) {
 	db := paymentIntegrationDB(t)
 	ctx := context.Background()

@@ -32,7 +32,7 @@ var AllowedTransitions = map[string]map[string]bool{
 		"delivered": true,
 	},
 	"delivered": {
-		"returned": true, // return flow only
+		// terminal; item-level return requests own inventory disposition
 	},
 	"cancelled": {
 		// terminal — no transitions out

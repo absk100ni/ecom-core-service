@@ -433,6 +433,38 @@ func (h *Handler) GetInvoice(c *gin.Context) {
 	h.invoiceH.GetInvoice(c)
 }
 
+func (h *Handler) GetCreditNotes(c *gin.Context) {
+	orderID := c.Param("id")
+	token := c.GetHeader("X-Guest-Token")
+	if token == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "X-Guest-Token header required"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, ok := h.verifyTokenForOrder(c, ctx, orderID, token); !ok {
+		return
+	}
+	c.Set("user_id", "")
+	h.invoiceH.GetCreditNotes(c)
+}
+
+func (h *Handler) GetCreditNote(c *gin.Context) {
+	orderID := c.Param("id")
+	token := c.GetHeader("X-Guest-Token")
+	if token == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "X-Guest-Token header required"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, ok := h.verifyTokenForOrder(c, ctx, orderID, token); !ok {
+		return
+	}
+	c.Set("user_id", "")
+	h.invoiceH.GetCreditNote(c)
+}
+
 // ==================== 5. GET /guest/orders/track ====================
 
 // Track handles GET /api/v1/guest/orders/track?order_number=X&phone=Y
@@ -504,6 +536,8 @@ func (h *Handler) Track(c *gin.Context) {
 		"payment_status": o.PaymentStatus,
 		"payment_plan":   o.PaymentPlan,
 		"cod_collected":  o.CODCollected,
+		"credit_notes":   o.CreditNotes,
+		"invoice_number": o.InvoiceNumber,
 		"delivered_at":   o.DeliveredAt,
 		"items":          items,
 		"total":          o.Total,

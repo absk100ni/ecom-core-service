@@ -31,6 +31,11 @@ func NewHandler(db *mongo.Database, cfg *config.Config) *Handler {
 }
 
 func invoiceEligible(order *models.Order) error {
+	// Once issued, the original tax invoice is immutable and remains available
+	// after partial/full refunds. Refunds are represented by credit notes.
+	if order.InvoiceNumber != "" {
+		return nil
+	}
 	if order.PaymentStatus != "paid" {
 		return fmt.Errorf("invoice available only after payment is confirmed")
 	}
@@ -87,6 +92,54 @@ func (h *Handler) AdminGetInvoice(c *gin.Context) {
 	}
 
 	h.serveInvoice(c, &order)
+}
+
+func (h *Handler) GetCreditNotes(c *gin.Context) {
+	orderID := c.Param("id")
+	userID := c.GetString("user_id")
+	isAdmin, _ := c.Get("is_admin")
+	filter := bson.M{"_id": orderID}
+	if isAdmin == nil || !isAdmin.(bool) {
+		filter["user_id"] = userID
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var order models.Order
+	if err := h.db.Collection("orders").FindOne(ctx, filter, options.FindOne().SetProjection(bson.M{"credit_notes": 1, "invoice_number": 1})).Decode(&order); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Order not found", "code": errcodes.EOrdNotFound.Code})
+		return
+	}
+	notes := order.CreditNotes
+	if notes == nil {
+		notes = []models.CreditNote{}
+	}
+	c.JSON(http.StatusOK, gin.H{"invoice_number": order.InvoiceNumber, "credit_notes": notes})
+}
+
+func (h *Handler) GetCreditNote(c *gin.Context) {
+	orderID := c.Param("id")
+	number := c.Param("number")
+	userID := c.GetString("user_id")
+	isAdmin, _ := c.Get("is_admin")
+	filter := bson.M{"_id": orderID}
+	if isAdmin == nil || !isAdmin.(bool) {
+		filter["user_id"] = userID
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var order models.Order
+	if err := h.db.Collection("orders").FindOne(ctx, filter).Decode(&order); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Order not found", "code": errcodes.EOrdNotFound.Code})
+		return
+	}
+	for index := range order.CreditNotes {
+		if order.CreditNotes[index].Number == number {
+			c.Header("Content-Type", "text/html; charset=utf-8")
+			c.String(http.StatusOK, h.renderCreditNoteHTML(&order, &order.CreditNotes[index]))
+			return
+		}
+	}
+	c.JSON(http.StatusNotFound, gin.H{"error": "Credit note not found"})
 }
 
 func (h *Handler) serveInvoice(c *gin.Context, order *models.Order) {
@@ -176,6 +229,112 @@ func (h *Handler) assignInvoiceNumber(ctx context.Context, order *models.Order) 
 	}
 
 	return invNum, &invDate, nil
+}
+
+// IssueCreditNote records a tax breakdown for a successful refund against an
+// issued invoice. It is idempotent by provider refund id.
+func (h *Handler) IssueCreditNote(ctx context.Context, order *models.Order, refundID string, amount int) error {
+	if order.InvoiceNumber == "" {
+		return fmt.Errorf("credit note requires an issued invoice")
+	}
+	if refundID == "" || amount <= 0 || amount > order.Total {
+		return fmt.Errorf("invalid credit note refund reference or amount")
+	}
+	var existing struct {
+		CreditNotes []models.CreditNote `bson:"credit_notes"`
+	}
+	if h.db.Collection("orders").FindOne(ctx, bson.M{"_id": order.ID}, options.FindOne().SetProjection(bson.M{"credit_notes": 1})).Decode(&existing) == nil {
+		for _, note := range existing.CreditNotes {
+			if note.RefundID == refundID {
+				return nil
+			}
+		}
+	}
+	productIDs := make([]string, 0, len(order.Items))
+	for _, item := range order.Items {
+		productIDs = append(productIDs, item.ProductID)
+	}
+	invoiceLines, err := h.computeInvoiceLines(order, h.fetchProducts(ctx, productIDs))
+	if err != nil {
+		return err
+	}
+	allocations := proportionalAllocation(amount, invoiceLines)
+	creditLines := make([]models.CreditNoteLine, 0, len(invoiceLines))
+	for index, line := range invoiceLines {
+		lineTotal := allocations[index]
+		if lineTotal == 0 {
+			continue
+		}
+		taxable := GSTInclusiveTaxable(lineTotal, line.GSTRate)
+		creditLines = append(creditLines, models.CreditNoteLine{
+			Description: line.Description, HSN: line.HSN, GSTRate: line.GSTRate,
+			TaxableValue: taxable, GSTAmount: lineTotal - taxable, LineTotal: lineTotal,
+		})
+	}
+	now := time.Now()
+	fy := fiscalYear(now)
+	var counter struct {
+		Seq int `bson:"seq"`
+	}
+	if err := h.db.Collection("counters").FindOneAndUpdate(ctx,
+		bson.M{"_id": fmt.Sprintf("credit_note_%s", fy)}, bson.M{"$inc": bson.M{"seq": 1}},
+		options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After),
+	).Decode(&counter); err != nil {
+		return fmt.Errorf("credit note counter: %w", err)
+	}
+	note := models.CreditNote{
+		Number: fmt.Sprintf("CN-%s-%06d", fy, counter.Seq), Date: now,
+		InvoiceNumber: order.InvoiceNumber, RefundID: refundID, Amount: amount, Lines: creditLines,
+	}
+	result, updateErr := h.db.Collection("orders").UpdateOne(ctx,
+		bson.M{"_id": order.ID, "invoice_number": order.InvoiceNumber, "credit_notes.refund_id": bson.M{"$ne": refundID}},
+		bson.M{"$push": bson.M{"credit_notes": note}, "$set": bson.M{"updated_at": now}},
+	)
+	if updateErr != nil {
+		return updateErr
+	}
+	if result.MatchedCount == 0 {
+		var current struct {
+			CreditNotes []models.CreditNote `bson:"credit_notes"`
+		}
+		if h.db.Collection("orders").FindOne(ctx, bson.M{"_id": order.ID}).Decode(&current) == nil {
+			for _, existingNote := range current.CreditNotes {
+				if existingNote.RefundID == refundID {
+					return nil
+				}
+			}
+		}
+		return fmt.Errorf("credit note could not be attached to invoice")
+	}
+	return nil
+}
+
+func proportionalAllocation(amount int, lines []InvoiceLine) []int {
+	allocations := make([]int, len(lines))
+	total := 0
+	for _, line := range lines {
+		total += line.LineTotal
+	}
+	if total <= 0 || amount <= 0 {
+		return allocations
+	}
+	type remainder struct {
+		index int
+		value int64
+	}
+	remainders := make([]remainder, len(lines))
+	allocated := 0
+	for index, line := range lines {
+		product := int64(amount) * int64(line.LineTotal)
+		allocations[index] = int(product / int64(total))
+		allocated += allocations[index]
+		remainders[index] = remainder{index: index, value: product % int64(total)}
+	}
+	sort.SliceStable(remainders, func(i, j int) bool { return remainders[i].value > remainders[j].value })
+	for index := 0; index < amount-allocated; index++ {
+		allocations[remainders[index].index]++
+	}
+	return allocations
 }
 
 // fiscalYear returns FY string like "2526" for April 2025 – March 2026

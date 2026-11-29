@@ -36,7 +36,13 @@ type returnItemRequest struct {
 	Reason    string `json:"reason" binding:"required"`
 }
 
-func validateReturnItems(orderItems []models.OrderItem, requested []returnItemRequest) ([]models.ReturnItem, error) {
+type restockItemRequest struct {
+	ProductID string `json:"product_id" binding:"required"`
+	VariantID string `json:"variant_id,omitempty"`
+	Qty       int    `json:"qty" binding:"required,gt=0"`
+}
+
+func validateReturnItems(orderItems []models.OrderItem, requested []returnItemRequest, alreadyReturned map[string]int) ([]models.ReturnItem, error) {
 	lineKey := func(productID, variantID string) string { return productID + "\x00" + variantID }
 	purchasedQty := make(map[string]int, len(orderItems))
 	for _, item := range orderItems {
@@ -50,16 +56,40 @@ func validateReturnItems(orderItems []models.OrderItem, requested []returnItemRe
 		if !exists {
 			return nil, fmt.Errorf("return item or selected variant is not part of this order")
 		}
+		remainingQty := maxQty - alreadyReturned[key]
+		if remainingQty <= 0 {
+			return nil, fmt.Errorf("all purchased quantity for product %s has already been returned", item.ProductID)
+		}
 		if seen[key] {
 			return nil, fmt.Errorf("duplicate order line in return request")
 		}
-		if item.Qty > maxQty {
-			return nil, fmt.Errorf("return quantity for product %s exceeds purchased quantity of %d", item.ProductID, maxQty)
+		if item.Qty > remainingQty {
+			return nil, fmt.Errorf("return quantity for product %s exceeds remaining returnable quantity of %d", item.ProductID, remainingQty)
 		}
 		seen[key] = true
 		items = append(items, models.ReturnItem{ProductID: item.ProductID, VariantID: item.VariantID, Qty: item.Qty, Reason: item.Reason})
 	}
 	return items, nil
+}
+
+func validateRestockItems(returned []models.ReturnItem, requested []restockItemRequest) ([]models.ReturnItem, error) {
+	lineKey := func(productID, variantID string) string { return productID + "\x00" + variantID }
+	limits := map[string]models.ReturnItem{}
+	for _, item := range returned {
+		limits[lineKey(item.ProductID, item.VariantID)] = item
+	}
+	seen := map[string]bool{}
+	result := make([]models.ReturnItem, 0, len(requested))
+	for _, item := range requested {
+		key := lineKey(item.ProductID, item.VariantID)
+		returnedItem, ok := limits[key]
+		if !ok || seen[key] || item.Qty > returnedItem.Qty {
+			return nil, fmt.Errorf("restock quantity must reference a returned order line and cannot exceed the returned quantity")
+		}
+		seen[key] = true
+		result = append(result, models.ReturnItem{ProductID: item.ProductID, VariantID: item.VariantID, Qty: item.Qty, Reason: returnedItem.Reason})
+	}
+	return result, nil
 }
 
 // Create handles POST /api/v1/orders/:id/return
@@ -122,9 +152,31 @@ func (h *Handler) Create(c *gin.Context) {
 		return
 	}
 
+	// Completed returns consume the original purchased quantity permanently. This
+	// prevents repeated return/refund claims after an earlier request is closed.
+	lineKey := func(productID, variantID string) string { return productID + "\x00" + variantID }
+	alreadyReturned := map[string]int{}
+	completedCursor, completedErr := h.db.Collection("return_requests").Find(ctx, bson.M{"order_id": orderID, "status": "completed"}, options.Find().SetProjection(bson.M{"items": 1}))
+	if completedErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Could not verify prior returns", "code": errcodes.ERtnCreateFailed.Code})
+		return
+	}
+	var completed []models.ReturnRequest
+	if err := completedCursor.All(ctx, &completed); err != nil {
+		completedCursor.Close(ctx)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Could not read prior returns", "code": errcodes.ERtnCreateFailed.Code})
+		return
+	}
+	completedCursor.Close(ctx)
+	for _, prior := range completed {
+		for _, item := range prior.Items {
+			alreadyReturned[lineKey(item.ProductID, item.VariantID)] += item.Qty
+		}
+	}
+
 	// Validate every requested line against the immutable order snapshot. Never
 	// trust product ids or quantities supplied by the browser.
-	items, validationErr := validateReturnItems(order.Items, req.Items)
+	items, validationErr := validateReturnItems(order.Items, req.Items, alreadyReturned)
 	if validationErr != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": validationErr.Error(), "code": errcodes.ERtnInvalidData.Code})
 		return
@@ -215,8 +267,9 @@ func (h *Handler) AdminUpdate(c *gin.Context) {
 	id := c.Param("id")
 
 	var req struct {
-		Status    string `json:"status" binding:"required,oneof=approved rejected completed"`
-		AdminNote string `json:"admin_note"`
+		Status       string               `json:"status" binding:"required,oneof=approved rejected completed"`
+		AdminNote    string               `json:"admin_note"`
+		RestockItems []restockItemRequest `json:"restock_items"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "code": errcodes.ERtnInvalidData.Code})
@@ -233,6 +286,22 @@ func (h *Handler) AdminUpdate(c *gin.Context) {
 	}
 	if !validReturnTransition(current.Status, req.Status) {
 		c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("Cannot transition return from '%s' to '%s'", current.Status, req.Status), "code": errcodes.ERtnInvalidData.Code})
+		return
+	}
+
+	if req.Status == "completed" {
+		restocked, validationErr := validateRestockItems(current.Items, req.RestockItems)
+		if validationErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": validationErr.Error(), "code": errcodes.ERtnInvalidData.Code})
+			return
+		}
+		if err := h.completeReturn(ctx, &current, restocked, req.AdminNote); err != nil {
+			log.Error("AdminUpdate", "Return completion failed", "return_id", id, "err", err.Error())
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Return completion failed without changing inventory", "code": errcodes.ERtnCreateFailed.Code})
+			return
+		}
+		c.Set("audit_reason", req.AdminNote)
+		c.JSON(http.StatusOK, gin.H{"message": "Return request updated", "status": req.Status})
 		return
 	}
 
@@ -257,4 +326,50 @@ func (h *Handler) AdminUpdate(c *gin.Context) {
 
 	c.Set("audit_reason", req.AdminNote)
 	c.JSON(http.StatusOK, gin.H{"message": "Return request updated", "status": req.Status})
+}
+
+func (h *Handler) completeReturn(ctx context.Context, current *models.ReturnRequest, restocked []models.ReturnItem, adminNote string) error {
+	session, err := h.db.Client().StartSession()
+	if err != nil {
+		return err
+	}
+	defer session.EndSession(ctx)
+	_, err = session.WithTransaction(ctx, func(sc mongo.SessionContext) (interface{}, error) {
+		for _, item := range restocked {
+			filter := bson.M{"_id": item.ProductID}
+			increment := bson.M{"stock": item.Qty}
+			updateOptions := options.Update()
+			if item.VariantID != "" {
+				filter["variants"] = bson.M{"$elemMatch": bson.M{"id": item.VariantID}}
+				increment["variants.$[variant].stock"] = item.Qty
+				updateOptions.SetArrayFilters(options.ArrayFilters{Filters: []interface{}{bson.M{"variant.id": item.VariantID}}})
+			}
+			result, updateErr := h.db.Collection("products").UpdateOne(sc, filter, bson.M{"$inc": increment}, updateOptions)
+			if updateErr != nil {
+				return nil, updateErr
+			}
+			if result.MatchedCount == 0 {
+				return nil, fmt.Errorf("product or variant %s/%s was not found for restock", item.ProductID, item.VariantID)
+			}
+		}
+		set := bson.M{
+			"status": "completed", "restocked_items": restocked,
+			"inventory_reconciled": true, "updated_at": time.Now(),
+		}
+		if adminNote != "" {
+			set["admin_note"] = adminNote
+		}
+		result, updateErr := h.db.Collection("return_requests").UpdateOne(sc,
+			bson.M{"_id": current.ID, "status": "approved", "inventory_reconciled": bson.M{"$ne": true}},
+			bson.M{"$set": set},
+		)
+		if updateErr != nil {
+			return nil, updateErr
+		}
+		if result.MatchedCount == 0 {
+			return nil, fmt.Errorf("return request changed while completing")
+		}
+		return nil, nil
+	})
+	return err
 }

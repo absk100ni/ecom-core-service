@@ -47,7 +47,7 @@
 1. Compare `refund_requested_amount`, `refund_amount`, `refund_id`, `payment_status`, and provider refund state.
 2. A `refund_pending` anomaly requires provider verification before retry.
 3. Never issue a second provider refund because the local update failed.
-4. COD reimbursement is a separate manual obligation; do not mark it automatically refunded.
+4. COD reimbursement is a separate manual payment. After sending it, record the amount and bank/UPI reference from the admin order page so revenue and the GST credit note are reconciled.
 5. Verify the provider amount, MongoDB refund history, customer-visible status, and collected-revenue calculation.
 
 ## Shipping incident
@@ -90,6 +90,8 @@
 - `OPS_REFUND_RECONCILIATION_REQUIRED`: refund outcome must be verified at the provider before retrying.
 - `OPS_SHIPMENT_RECONCILIATION_REQUIRED`: Shipmozo and local shipment state disagree; do not create another shipment.
 - `OPS_SHIPMOZO_SYNC_FAILED`: manual courier assignment repeatedly failed to synchronize from Shipmozo.
+- `OPS_UNMATCHED_PAYMENT_EVENT`: a signed captured-payment event has no local payment record; keep the webhook retryable and reconcile before fulfillment.
+- `OPS_CREDIT_NOTE_RECONCILIATION_REQUIRED`: refund succeeded but its GST credit note still needs reconciliation.
 - `OPS_SHIPMENT_MISSING`: confirmed order has no shipment after the configured threshold.
 - `OPS_SHIPMENT_AWB_MISSING`: shipment exists without an AWB.
 - `OPS_SHIPMENT_CANCELLATION_MISMATCH`: local cancellation was blocked until Shipmozo cancellation is confirmed.
