@@ -1,6 +1,7 @@
 package returns
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -77,7 +78,7 @@ func TestValidateReturnItems(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			items, err := validateReturnItems(orderItems, test.requested)
+			items, err := validateReturnItems(orderItems, test.requested, map[string]int{})
 			if (err != nil) != test.wantErr {
 				t.Fatalf("validateReturnItems() error = %v, wantErr %v", err, test.wantErr)
 			}
@@ -85,6 +86,24 @@ func TestValidateReturnItems(t *testing.T) {
 				t.Fatalf("validated %d items, want %d", len(items), len(test.requested))
 			}
 		})
+	}
+}
+
+func TestCompletedReturnQuantityCannotBeClaimedAgain(t *testing.T) {
+	orderItems := []models.OrderItem{{ProductID: "product-a", VariantID: "red", Quantity: 2}}
+	requested := []returnItemRequest{{ProductID: "product-a", VariantID: "red", Qty: 2, Reason: "second claim"}}
+	if _, err := validateReturnItems(orderItems, requested, map[string]int{"product-a\x00red": 1}); err == nil {
+		t.Fatal("expected cumulative completed return quantity to reduce the remaining allowance")
+	}
+}
+
+func TestValidateRestockItems(t *testing.T) {
+	returned := []models.ReturnItem{{ProductID: "product-a", VariantID: "red", Qty: 2, Reason: "return"}}
+	if _, err := validateRestockItems(returned, []restockItemRequest{{ProductID: "product-a", VariantID: "red", Qty: 1}}); err != nil {
+		t.Fatalf("valid partial restock rejected: %v", err)
+	}
+	if _, err := validateRestockItems(returned, []restockItemRequest{{ProductID: "product-a", VariantID: "red", Qty: 3}}); err == nil {
+		t.Fatal("restock above returned quantity should fail")
 	}
 }
 
@@ -105,5 +124,26 @@ func TestValidReturnTransition(t *testing.T) {
 		if got := validReturnTransition(test.current, test.next); got != test.valid {
 			t.Errorf("validReturnTransition(%q, %q) = %v, want %v", test.current, test.next, got, test.valid)
 		}
+	}
+}
+
+func TestReturnTransactionUnavailable(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"standalone mongo", fmt.Errorf("Transaction numbers are only allowed on a replica set member or mongos"), true},
+		{"unsupported transactions", fmt.Errorf("deployment does not support transactions"), true},
+		{"replica set outage", fmt.Errorf("server selection failed: replica set has no primary"), false},
+		{"ordinary write failure", fmt.Errorf("connection reset by peer"), false},
+		{"nil", nil, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := returnTransactionUnavailable(test.err); got != test.want {
+				t.Fatalf("returnTransactionUnavailable(%v) = %v, want %v", test.err, got, test.want)
+			}
+		})
 	}
 }

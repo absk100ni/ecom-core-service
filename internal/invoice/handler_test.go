@@ -192,6 +192,13 @@ func TestInvoiceRejectsUnconfiguredShippingTax(t *testing.T) {
 	}
 }
 
+func TestRefundedOrderKeepsIssuedInvoiceAvailable(t *testing.T) {
+	order := &models.Order{PaymentStatus: "refunded", InvoiceNumber: "INV-2526-000001"}
+	if err := invoiceEligible(order); err != nil {
+		t.Fatalf("issued invoice must remain available after refund: %v", err)
+	}
+}
+
 func TestPartialCODInvoiceRequiresCollection(t *testing.T) {
 	order := &models.Order{PaymentStatus: "paid", PaymentPlan: "partial", CODAmount: 8000}
 	if err := invoiceEligible(order); err == nil {
@@ -289,5 +296,46 @@ func TestInvoiceUsesOrderTaxSnapshotAfterCatalogChanges(t *testing.T) {
 	}
 	if lines[0].GSTRate != 18 || lines[0].HSN != "9405" {
 		t.Fatalf("invoice used mutable catalog tax data: %+v", lines[0])
+	}
+}
+
+func TestCreditNoteAllocationAndIdempotency(t *testing.T) {
+	db := invoiceTestDB(t)
+	ctx := context.Background()
+	now := time.Now()
+	order := models.Order{
+		ID: "credit-order", OrderNumber: "ORD-CREDIT", InvoiceNumber: "INV-2526-000001", InvoiceDate: &now,
+		Subtotal: 23600, Total: 23600, PaymentStatus: "refunded",
+		Items: []models.OrderItem{
+			{ProductID: "p1", Name: "Light", Price: 11800, Quantity: 1, GSTPercent: 18, HSNCode: "9405"},
+			{ProductID: "p2", Name: "Cable", Price: 11800, Quantity: 1, GSTPercent: 18, HSNCode: "8544"},
+		}, CreatedAt: now, UpdatedAt: now,
+	}
+	if _, err := db.Collection("orders").InsertOne(ctx, order); err != nil {
+		t.Fatal(err)
+	}
+	handler := &Handler{db: db, cfg: &config.Config{}}
+	if err := handler.IssueCreditNote(ctx, &order, "refund-1", 11800); err != nil {
+		t.Fatal(err)
+	}
+	if err := handler.IssueCreditNote(ctx, &order, "refund-1", 11800); err != nil {
+		t.Fatal(err)
+	}
+	var stored models.Order
+	if err := db.Collection("orders").FindOne(ctx, bson.M{"_id": order.ID}).Decode(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if len(stored.CreditNotes) != 1 || stored.CreditNotes[0].Amount != 11800 {
+		t.Fatalf("unexpected credit notes: %+v", stored.CreditNotes)
+	}
+	lineTotal := 0
+	for _, line := range stored.CreditNotes[0].Lines {
+		lineTotal += line.LineTotal
+		if line.TaxableValue+line.GSTAmount != line.LineTotal {
+			t.Fatalf("credit line tax mismatch: %+v", line)
+		}
+	}
+	if lineTotal != 11800 {
+		t.Fatalf("credit note lines total %d, want 11800", lineTotal)
 	}
 }

@@ -198,6 +198,7 @@ func main() {
 	paymentH.WithNotifier(notifier)
 	shippingH.WithNotifier(notifier)
 	invoiceH := invoice.NewHandler(db, cfg)
+	orderH.WithCreditNoteIssuer(invoiceH)
 	returnsH := returns.NewHandler(db, cfg)
 	contactH := contact.NewHandler(db, cfg, appCache, notifier)
 	guestH := guest.NewHandler(db, cfg, orderH, paymentH, invoiceH, returnsH)
@@ -262,6 +263,8 @@ func main() {
 			guestGroup.POST("/orders/:id/cancel", middleware.RateLimitMiddleware(appCache, 5, 15*time.Minute), guestH.Cancel)
 			guestGroup.POST("/orders/:id/return", middleware.RateLimitMiddleware(appCache, 5, 15*time.Minute), guestH.CreateReturn)
 			guestGroup.GET("/orders/:id/invoice", middleware.RateLimitMiddleware(appCache, 10, 15*time.Minute), guestH.GetInvoice)
+			guestGroup.GET("/orders/:id/credit-notes", middleware.RateLimitMiddleware(appCache, 10, 15*time.Minute), guestH.GetCreditNotes)
+			guestGroup.GET("/orders/:id/credit-notes/:number", middleware.RateLimitMiddleware(appCache, 10, 15*time.Minute), guestH.GetCreditNote)
 			guestGroup.GET("/orders/track", middleware.RateLimitMiddleware(appCache, 5, 15*time.Minute), guestH.Track)
 		}
 	}
@@ -283,6 +286,8 @@ func main() {
 		protected.POST("/orders/:id/abandon", orderH.Abandon)
 		protected.GET("/orders/:id/tracking", shippingH.Track)
 		protected.GET("/orders/:id/invoice", invoiceH.GetInvoice)
+		protected.GET("/orders/:id/credit-notes", invoiceH.GetCreditNotes)
+		protected.GET("/orders/:id/credit-notes/:number", invoiceH.GetCreditNote)
 		protected.POST("/orders/:id/return", returnsH.Create)
 		protected.GET("/orders/:id/return", returnsH.Get)
 
@@ -350,10 +355,11 @@ func main() {
 		adminGroup.GET("/orders/:id", orderH.Get) // admin scope via is_admin ctx key
 		adminGroup.PUT("/order/:id/status", orderH.UpdateStatus)
 		adminGroup.POST("/order/:id/refund", orderH.ProcessRefund) // legacy route
+		adminGroup.GET("/orders/:id/refund-eligibility", orderH.RefundEligibility)
 		adminGroup.POST("/orders/:id/refund", orderH.ProcessRefund)
+		adminGroup.POST("/orders/:id/cod-refund", orderH.RecordCODRefund)
+		adminGroup.POST("/orders/:id/reconcile-credit-note", orderH.ReconcileCreditNote)
 		adminGroup.POST("/orders/:id/push-shipmozo", shippingH.PushOrder)
-		adminGroup.POST("/orders/:id/ship", shippingH.CreateShipment)
-		adminGroup.POST("/shipping/create", shippingH.CreateShipment) // legacy route
 
 		adminGroup.POST("/coupons", couponH.Create)
 		adminGroup.GET("/coupons", couponH.List)
@@ -379,6 +385,8 @@ func main() {
 
 		// Invoice (admin access any order)
 		adminGroup.GET("/orders/:id/invoice", invoiceH.AdminGetInvoice)
+		adminGroup.GET("/orders/:id/credit-notes", invoiceH.GetCreditNotes)
+		adminGroup.GET("/orders/:id/credit-notes/:number", invoiceH.GetCreditNote)
 	}
 
 	srv := &http.Server{
@@ -475,6 +483,7 @@ func ensureIndexes(db *mongo.Database) {
 		{"admin_audit_events", mongo.IndexModel{Keys: bson.D{{Key: "timestamp", Value: -1}}}},
 		{"admin_audit_events", mongo.IndexModel{Keys: bson.D{{Key: "resource_id", Value: 1}, {Key: "timestamp", Value: -1}}}},
 		{"ops_leases", mongo.IndexModel{Keys: bson.D{{Key: "expires_at", Value: 1}}}},
+		{"unmatched_payment_events", mongo.IndexModel{Keys: bson.D{{Key: "resolved", Value: 1}, {Key: "first_seen", Value: 1}}}},
 	}
 
 	for _, idx := range indexes {
@@ -520,6 +529,11 @@ func ensureCriticalIndexes(db *mongo.Database) error {
 	}{
 		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "idempotency_owner", Value: 1}, {Key: "idempotency_key", Value: 1}}, Options: options.Index().SetUnique(true).SetName("order_idempotency_owner_unique").SetPartialFilterExpression(bson.M{"idempotency_owner": bson.M{"$type": "string", "$gt": ""}, "idempotency_key": bson.M{"$type": "string", "$gt": ""}})}},
 		{"users", mongo.IndexModel{Keys: bson.D{{Key: "google_sub", Value: 1}}, Options: options.Index().SetUnique(true).SetName("google_sub_unique_nonempty").SetPartialFilterExpression(bson.M{"google_sub": bson.M{"$type": "string", "$gt": ""}})}},
+		{"users", mongo.IndexModel{Keys: bson.D{{Key: "phone", Value: 1}}, Options: options.Index().SetUnique(true).SetName("phone_unique_nonempty").SetPartialFilterExpression(bson.M{"phone": bson.M{"$gt": ""}})}},
+		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "order_number", Value: 1}}, Options: options.Index().SetUnique(true).SetName("order_number_1")}},
+		{"carts", mongo.IndexModel{Keys: bson.D{{Key: "user_id", Value: 1}}, Options: options.Index().SetUnique(true).SetName("user_id_1")}},
+		{"coupons", mongo.IndexModel{Keys: bson.D{{Key: "code", Value: 1}}, Options: options.Index().SetUnique(true).SetName("code_1")}},
+		{"admins", mongo.IndexModel{Keys: bson.D{{Key: "email", Value: 1}}, Options: options.Index().SetUnique(true).SetName("email_1")}},
 		{"return_requests", mongo.IndexModel{Keys: bson.D{{Key: "order_id", Value: 1}}, Options: options.Index().SetUnique(true).SetName("one_open_return_per_order").SetPartialFilterExpression(bson.M{"status": bson.M{"$in": []string{"requested", "approved"}}})}},
 		{"payments", mongo.IndexModel{
 			Keys: bson.D{{Key: "order_id", Value: 1}},
@@ -553,9 +567,13 @@ func revenueAnalytics(db *mongo.Database) gin.HandlerFunc {
 			}},
 			bson.M{"$ifNull": bson.A{"$total", 0}},
 		}}
+		refundTotal := bson.M{"$add": bson.A{
+			bson.M{"$ifNull": bson.A{"$refund_amount", 0}},
+			bson.M{"$ifNull": bson.A{"$cod_refund_amount", 0}},
+		}}
 		collectedAmount := bson.M{"$max": bson.A{
 			0,
-			bson.M{"$subtract": bson.A{grossCollected, bson.M{"$ifNull": bson.A{"$refund_amount", 0}}}},
+			bson.M{"$subtract": bson.A{grossCollected, refundTotal}},
 		}}
 		paidStatuses := bson.M{"$in": []string{"paid", "refund_pending", "refunded"}}
 		pipeline := mongo.Pipeline{

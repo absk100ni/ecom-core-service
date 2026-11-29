@@ -47,6 +47,10 @@ func (h *Handler) PushOrder(c *gin.Context) {
 
 // CreateShipment — POST /api/v1/admin/orders/:id/ship (IDEMPOTENT)
 func (h *Handler) CreateShipment(c *gin.Context) {
+	if h.cfg.Environment == "production" && c.Query("push_only") != "true" {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Automatic courier assignment is disabled for production launch"})
+		return
+	}
 	orderID := c.Param("id")
 	if orderID == "" {
 		// Fallback for old route /admin/shipping/create

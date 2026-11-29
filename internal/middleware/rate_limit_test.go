@@ -33,6 +33,26 @@ func TestRateLimitPoliciesUseSeparateRedisKeys(t *testing.T) {
 	}
 }
 
+func TestLocalFallbackKeepsRoutesIndependent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(RateLimitMiddleware(nil, 1, time.Minute))
+	router.GET("/a", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.GET("/b", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	for _, path := range []string{"/a", "/b"} {
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		if response.Code != http.StatusNoContent {
+			t.Fatalf("first request to %s returned %d", path, response.Code)
+		}
+	}
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/a", nil))
+	if response.Code != http.StatusTooManyRequests {
+		t.Fatalf("second request to same route returned %d, want 429", response.Code)
+	}
+}
+
 func TestCriticalRouteBypassesGlobalLimiter(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	limiter := &recordingLimiter{}

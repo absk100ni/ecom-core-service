@@ -117,13 +117,13 @@ func rateLimitMiddleware(shared rateLimiter, maxReq int, window time.Duration, e
 		}
 	}()
 
-	localAllow := func(ip string) bool {
+	localAllow := func(key string) bool {
 		mu.Lock()
-		if _, ok := clients[ip]; !ok {
-			clients[ip] = &client{limiter: rate.NewLimiter(rate.Every(window/time.Duration(maxReq)), maxReq)}
+		if _, ok := clients[key]; !ok {
+			clients[key] = &client{limiter: rate.NewLimiter(rate.Every(window/time.Duration(maxReq)), maxReq)}
 		}
-		clients[ip].lastSeen = time.Now()
-		l := clients[ip].limiter
+		clients[key].lastSeen = time.Now()
+		l := clients[key].limiter
 		mu.Unlock()
 		return l.Allow()
 	}
@@ -149,10 +149,10 @@ func rateLimitMiddleware(shared rateLimiter, maxReq int, window time.Duration, e
 			if counted {
 				allowed = ok
 			} else {
-				allowed = localAllow(ip) // Redis unavailable — fall back to local bucket
+				allowed = localAllow(sharedKey) // Redis unavailable — preserve the same policy namespace
 			}
 		} else {
-			allowed = localAllow(ip)
+			allowed = localAllow(sharedKey)
 		}
 
 		if !allowed {

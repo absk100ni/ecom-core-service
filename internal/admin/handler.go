@@ -170,9 +170,13 @@ func (h *Handler) Stats(c *gin.Context) {
 		}},
 		bson.M{"$ifNull": bson.A{"$total", 0}},
 	}}
+	refundTotal := bson.M{"$add": bson.A{
+		bson.M{"$ifNull": bson.A{"$refund_amount", 0}},
+		bson.M{"$ifNull": bson.A{"$cod_refund_amount", 0}},
+	}}
 	netCollected := bson.M{"$max": bson.A{
 		0,
-		bson.M{"$subtract": bson.A{grossCollected, bson.M{"$ifNull": bson.A{"$refund_amount", 0}}}},
+		bson.M{"$subtract": bson.A{grossCollected, refundTotal}},
 	}}
 	revCursor, err := h.db.Collection("orders").Aggregate(ctx, mongo.Pipeline{
 		{{Key: "$match", Value: bson.M{"payment_status": bson.M{"$in": []string{"paid", "refund_pending", "refunded"}}}}},

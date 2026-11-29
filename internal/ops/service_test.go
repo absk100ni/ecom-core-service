@@ -41,7 +41,8 @@ func TestBoundedPagination(t *testing.T) {
 func TestAuditRoutesCoverCriticalMutations(t *testing.T) {
 	required := []string{
 		"PUT /api/v1/admin/products/:id", "PUT /api/v1/admin/order/:id/status",
-		"POST /api/v1/admin/orders/:id/refund", "POST /api/v1/admin/orders/:id/ship",
+		"POST /api/v1/admin/orders/:id/refund", "POST /api/v1/admin/orders/:id/cod-refund",
+		"POST /api/v1/admin/orders/:id/reconcile-credit-note", "POST /api/v1/admin/orders/:id/push-shipmozo",
 		"PUT /api/v1/admin/returns/:id", "PUT /api/v1/admin/reviews/:id/approve",
 	}
 	for _, route := range required {
@@ -131,7 +132,14 @@ func TestPaymentAndShipmentMismatchAnomalies(t *testing.T) {
 		bson.M{"_id": "shipment-mismatch", "status": "processing", "payment_status": "paid", "shipment_cancellation_blocked": true, "shipment_id": "shipment-1", "created_at": now, "updated_at": now},
 		bson.M{"_id": "payment-reconcile", "status": "confirmed", "payment_status": "paid", "payment_reconciliation_required": true, "created_at": now, "updated_at": now},
 		bson.M{"_id": "shipmozo-sync", "status": "processing", "payment_status": "paid", "shipment_id": "shipment-2", "shipmozo_sync_failures": 5, "created_at": now, "updated_at": now},
+		bson.M{"_id": "stale-payment-lock", "status": "placed", "payment_status": "pending", "payment_creation_lock": true, "payment_creation_started_at": now.Add(-20 * time.Minute), "created_at": now, "updated_at": now},
+		bson.M{"_id": "stale-refund-lock", "status": "confirmed", "payment_status": "paid", "refund_processing": true, "refund_processing_started_at": now.Add(-2 * time.Hour), "created_at": now, "updated_at": now},
+		bson.M{"_id": "credit-note-reconcile", "status": "delivered", "payment_status": "refunded", "credit_note_reconciliation_required": true, "created_at": now, "updated_at": now},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Collection("unmatched_payment_events").InsertOne(ctx, bson.M{"_id": "razorpay:pay-unmatched", "provider": "razorpay", "payment_id": "pay-unmatched", "resolved": false, "first_seen": now, "last_seen": now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +153,10 @@ func TestPaymentAndShipmentMismatchAnomalies(t *testing.T) {
 		EventShipmentCancelMismatch + ":shipment-mismatch",
 		EventPaymentReconciliation + ":payment-reconcile",
 		EventShipmozoSyncFailed + ":shipmozo-sync",
+		EventUnmatchedPayment + ":razorpay:pay-unmatched",
+		EventPaymentReconciliation + ":stale-payment-lock",
+		EventRefundReconciliation + ":stale-refund-lock",
+		EventCreditNoteReconciliation + ":credit-note-reconcile",
 	} {
 		var anomaly Anomaly
 		if err := db.Collection("ops_anomalies").FindOne(ctx, bson.M{"_id": key, "active": true}).Decode(&anomaly); err != nil {
