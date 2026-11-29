@@ -30,6 +30,10 @@ const (
 	EventPaymentAmountMismatch  = "OPS_PAYMENT_AMOUNT_MISMATCH"
 	EventShipmentCancelMismatch = "OPS_SHIPMENT_CANCELLATION_MISMATCH"
 	EventDeliveryException      = "OPS_DELIVERY_EXCEPTION"
+	EventPaymentReconciliation  = "OPS_PAYMENT_RECONCILIATION_REQUIRED"
+	EventRefundReconciliation   = "OPS_REFUND_RECONCILIATION_REQUIRED"
+	EventShipmentReconciliation = "OPS_SHIPMENT_RECONCILIATION_REQUIRED"
+	EventShipmozoSyncFailed     = "OPS_SHIPMOZO_SYNC_FAILED"
 )
 
 type Anomaly struct {
@@ -210,14 +214,18 @@ func (s *Service) Scan(ctx context.Context) error {
 		filter                                  bson.M
 		cutoff                                  time.Time
 	}{
-		{EventPendingPaymentStale, "high", "Order remains pending beyond the payment window", "Confirm provider payment state before expiring or retrying the order", bson.M{"status": "pending", "payment_status": "pending", "created_at": bson.M{"$lt": now.Add(-time.Duration(s.cfg.PendingOrderTTLMinutes) * time.Minute)}}, now},
-		{EventPaidStateMismatch, "critical", "Paid order is in a non-fulfillable state", "Compare the order with the payment provider before changing any state", bson.M{"payment_status": "paid", "status": bson.M{"$in": []string{"pending", "cancelled", "expired"}}}, now},
+		{EventPendingPaymentStale, "high", "Order remains pending beyond the payment window", "Confirm provider payment state before expiring or retrying the order", bson.M{"status": "placed", "payment_status": "pending", "created_at": bson.M{"$lt": now.Add(-time.Duration(s.cfg.PendingOrderTTLMinutes) * time.Minute)}}, now},
+		{EventPaidStateMismatch, "critical", "Paid order is in a non-fulfillable state", "Compare the order with the payment provider before changing any state", bson.M{"payment_status": "paid", "status": bson.M{"$in": []string{"placed", "cancelled", "expired"}}}, now},
 		{EventShipmentMissing, "high", "Confirmed order has no recorded shipment", "Check fulfillment readiness and Shipmozo before creating a shipment", bson.M{"status": bson.M{"$in": []string{"confirmed", "processing"}}, "created_at": bson.M{"$lt": now.Add(-time.Duration(s.cfg.OpsShipmentStaleMinutes) * time.Minute)}, "$or": []bson.M{{"shipment_id": ""}, {"shipment_id": bson.M{"$exists": false}}}}, now},
 		{EventRefundPending, "critical", "Refund remains pending beyond the reconciliation window", "Compare the refund with the payment provider before retrying", bson.M{"payment_status": "refund_pending", "updated_at": bson.M{"$lt": now.Add(-time.Duration(s.cfg.OpsRefundStaleMinutes) * time.Minute)}}, now},
 		{EventStockRollback, "high", "Cancelled, expired or returned order has incomplete stock restoration", "Inspect stock movement before manually correcting inventory", bson.M{"$or": []bson.M{{"status": bson.M{"$in": []string{"cancelled", "expired", "returned"}}, "stock_released": bson.M{"$ne": true}}, {"stock_release_reconciliation_required": true}}}, now},
 		{EventPaymentAmountMismatch, "critical", "Provider payment amount or currency disagrees with the order payment", "Do not fulfill or refund until the provider payment is reconciled", bson.M{"payment_validation_mismatch": true}, now},
 		{EventShipmentCancelMismatch, "critical", "Local cancellation was blocked because the order still exists in Shipmozo", "Cancel the order in Shipmozo and wait for provider confirmation before retrying locally", bson.M{"shipment_cancellation_blocked": true}, now},
 		{EventDeliveryException, "high", "Shipment requires NDR or return-to-origin action", "Review the courier event, contact the customer when appropriate, and reconcile stock/refund only after the parcel outcome is confirmed", bson.M{"status": bson.M{"$in": []string{"delivery_failed", "rto_in_transit", "rto_delivered"}}}, now},
+		{EventPaymentReconciliation, "critical", "Payment provider and local payment state require reconciliation", "Compare the payment provider, payment record and order before retrying or fulfilling", bson.M{"payment_reconciliation_required": true}, now},
+		{EventRefundReconciliation, "critical", "Refund provider outcome requires reconciliation", "Verify the provider refund before any retry", bson.M{"refund_reconciliation_required": true}, now},
+		{EventShipmentReconciliation, "critical", "Shipmozo and local shipment state require reconciliation", "Compare Shipmozo order/AWB with the local order before another shipment action", bson.M{"shipment_reconciliation_required": true}, now},
+		{EventShipmozoSyncFailed, "high", "Manual Shipmozo assignment has repeatedly failed to synchronize", "Check Shipmozo order detail availability and reconcile the provider order before fulfillment", bson.M{"shipmozo_sync_failures": bson.M{"$gte": 5}}, now},
 	}
 	for _, check := range orderChecks {
 		cursor, err := s.db.Collection("orders").Find(ctx, check.filter, options.Find().SetProjection(bson.M{"_id": 1, "created_at": 1, "updated_at": 1}))
@@ -298,7 +306,12 @@ func (s *Service) Scan(ctx context.Context) error {
 	for key := range seen {
 		keys = append(keys, key)
 	}
-	filter := bson.M{"active": true}
+	filter := bson.M{"active": true, "event_code": bson.M{"$in": []string{
+		EventPendingPaymentStale, EventPaidStateMismatch, EventShipmentMissing, EventAWBMissing,
+		EventRefundPending, EventStockRollback, EventPaymentAmountMismatch, EventShipmentCancelMismatch,
+		EventDeliveryException, EventPaymentReconciliation, EventRefundReconciliation,
+		EventShipmentReconciliation, EventShipmozoSyncFailed,
+	}}}
 	if len(keys) > 0 {
 		filter["_id"] = bson.M{"$nin": keys}
 	}

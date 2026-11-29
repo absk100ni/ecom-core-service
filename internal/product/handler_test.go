@@ -250,6 +250,21 @@ func TestParseRequiredNonNegativeInt(t *testing.T) {
 	}
 }
 
+func TestCSVRequiresExplicitPriceUnit(t *testing.T) {
+	hasPaise := false
+	for _, column := range requiredCSVColumns {
+		if column == "price" {
+			t.Fatal("ambiguous price column must not be accepted")
+		}
+		if column == "price_paise" {
+			hasPaise = true
+		}
+	}
+	if !hasPaise {
+		t.Fatal("price_paise must be required")
+	}
+}
+
 func TestCSVRequiresStockColumn(t *testing.T) {
 	for _, column := range requiredCSVColumns {
 		if column == "stock" {

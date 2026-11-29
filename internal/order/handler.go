@@ -45,6 +45,7 @@ var (
 	ErrDeliveryCheckFailed = errors.New("delivery availability could not be confirmed")
 	ErrPriceChanged        = errors.New("a product price changed")
 	ErrCouponInvalid       = errors.New("coupon is no longer available")
+	ErrFullCODDisabled     = errors.New("zero-advance COD is disabled")
 )
 
 type serviceabilityChecker interface {
@@ -184,6 +185,8 @@ func (h *Handler) Create(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"error": "A product price changed. Refresh your cart and review the new total before paying.", "code": errcodes.EOrdCreateFailed.Code})
 		case errors.Is(err, ErrCouponInvalid):
 			c.JSON(http.StatusConflict, gin.H{"error": "The coupon is no longer available. Review the total and try again.", "code": errcodes.EOrdCreateFailed.Code})
+		case errors.Is(err, ErrFullCODDisabled):
+			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "A positive online advance is required for partial-payment orders", "code": errcodes.EPartCODDisabled.Code})
 		default:
 			log.ErrorWithCode("CREATE", errcodes.EOrdCreateFailed.Code, "Order creation failed", "user_id", userID, "err", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create order", "code": errcodes.EOrdCreateFailed.Code})
@@ -385,8 +388,8 @@ func (h *Handler) buildOrder(ctx context.Context, userID string, cartItems []mod
 		if maxAdvancePercent > effectivePercent {
 			effectivePercent = maxAdvancePercent
 		}
-		if effectivePercent < 0 {
-			effectivePercent = 0
+		if effectivePercent <= 0 {
+			return nil, items, nil, ErrFullCODDisabled
 		}
 		if effectivePercent > 100 {
 			effectivePercent = 100

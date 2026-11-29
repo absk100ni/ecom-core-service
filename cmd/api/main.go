@@ -70,6 +70,9 @@ func main() {
 		if cfg.GuestTokenSecret == "" || cfg.GuestTokenSecret == "dev-guest-secret" {
 			log.Fatal("FATAL: GUEST_TOKEN_SECRET is unset or the default in production.")
 		}
+		if cfg.AdminPassword != "" && len(cfg.AdminPassword) < 12 {
+			log.Fatal("FATAL: ADMIN_PASSWORD must contain at least 12 characters when used to seed an admin.")
+		}
 		if cfg.CORSOrigins == "*" {
 			appLog.Warn("Init", "CORS_ORIGINS is '*' in production — set explicit origins")
 		}
@@ -121,7 +124,7 @@ func main() {
 	corsConfig := cors.Config{
 		AllowOrigins:     corsOrigins,
 		AllowMethods:     []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization", "Idempotency-Key", "X-Request-ID"},
+		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization", "Idempotency-Key", "X-Guest-Token", "X-Request-ID"},
 		ExposeHeaders:    []string{"X-Request-ID"},
 		AllowCredentials: true,
 		MaxAge:           12 * time.Hour,
@@ -197,7 +200,7 @@ func main() {
 	invoiceH := invoice.NewHandler(db, cfg)
 	returnsH := returns.NewHandler(db, cfg)
 	contactH := contact.NewHandler(db, cfg, appCache, notifier)
-	guestH := guest.NewHandler(db, cfg, orderH, paymentH)
+	guestH := guest.NewHandler(db, cfg, orderH, paymentH, invoiceH, returnsH)
 
 	// Seed admin and fail closed if production would start without any operator.
 	adminH.SeedAdmin()
@@ -256,6 +259,9 @@ func main() {
 			guestGroup.POST("/payment/create", middleware.RateLimitMiddleware(appCache, 5, 10*time.Minute), featureFlagService.RequireEnabled(featureflags.GuestCheckoutEnabled), featureFlagService.BlockDuringMaintenance, checkoutGuard, guestH.CreatePayment)
 			guestGroup.POST("/payment/verify", guestH.VerifyPayment)
 			guestGroup.POST("/orders/:id/abandon", guestH.Abandon)
+			guestGroup.POST("/orders/:id/cancel", middleware.RateLimitMiddleware(appCache, 5, 15*time.Minute), guestH.Cancel)
+			guestGroup.POST("/orders/:id/return", middleware.RateLimitMiddleware(appCache, 5, 15*time.Minute), guestH.CreateReturn)
+			guestGroup.GET("/orders/:id/invoice", middleware.RateLimitMiddleware(appCache, 10, 15*time.Minute), guestH.GetInvoice)
 			guestGroup.GET("/orders/track", middleware.RateLimitMiddleware(appCache, 5, 15*time.Minute), guestH.Track)
 		}
 	}
@@ -499,6 +505,7 @@ func ensureCriticalIndexes(db *mongo.Database) error {
 	for _, index := range []struct{ collection, name string }{
 		{"orders", "order_idempotency_unique"},
 		{"users", "google_sub_1"},
+		{"payments", "one_active_payment_per_order"},
 	} {
 		if _, err := db.Collection(index.collection).Indexes().DropOne(ctx, index.name); err != nil &&
 			!strings.Contains(strings.ToLower(err.Error()), "index not found") &&
@@ -517,7 +524,7 @@ func ensureCriticalIndexes(db *mongo.Database) error {
 		{"payments", mongo.IndexModel{
 			Keys: bson.D{{Key: "order_id", Value: 1}},
 			Options: options.Index().SetUnique(true).SetName("one_active_payment_per_order").
-				SetPartialFilterExpression(bson.M{"status": "created"}),
+				SetPartialFilterExpression(bson.M{"status": bson.M{"$in": []string{"created", "failed"}}}),
 		}},
 		{"shipments", mongo.IndexModel{Keys: bson.D{{Key: "order_id", Value: 1}}, Options: options.Index().SetUnique(true).SetName("shipment_order_unique")}},
 		{"shipments", mongo.IndexModel{Keys: bson.D{{Key: "awb", Value: 1}}, Options: options.Index().SetUnique(true).SetName("shipment_awb_unique")}},

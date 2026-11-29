@@ -77,6 +77,10 @@ func (h *Handler) CreateShipment(c *gin.Context) {
 		return
 	}
 
+	if order.PaymentReconciliationRequired {
+		c.JSON(http.StatusConflict, gin.H{"error": "Payment reconciliation must be completed before shipment creation", "code": errcodes.EShprNotReady.Code})
+		return
+	}
 	// Validate: order must be confirmed and advance paid
 	if order.Status != "confirmed" && order.Status != "processing" {
 		log.WarnWithCode("SHIP", errcodes.EShprNotReady.Code, "Order not ready to ship", "order_id", orderID, "status", order.Status)

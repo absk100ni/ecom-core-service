@@ -102,6 +102,25 @@ func (h *Handler) syncPushedOrder(parent context.Context, order *models.Order) {
 		return
 	}
 	providerStatus := strings.ToLower(strings.TrimSpace(detail.Status))
+	if !strings.Contains(providerStatus, "cancel") {
+		providerTotalMatches := detail.OrderTotalPaise > 0 &&
+			(detail.OrderTotalPaise == order.Total || detail.OrderTotalPaise+detail.ShippingChargesPaise == order.Total)
+		if !providerTotalMatches || detail.CollectableAmountPaise != order.CODAmount {
+			_, _ = h.db.Collection("orders").UpdateOne(parent, bson.M{"_id": order.ID}, bson.M{
+				"$set": bson.M{
+					"shipment_reconciliation_required": true,
+					"shipment_reconciliation_error":    "Shipmozo order total or collectable COD does not match the local order",
+					"shipmozo_provider_order_total":    detail.OrderTotalPaise,
+					"shipmozo_provider_shipping":       detail.ShippingChargesPaise,
+					"shipmozo_provider_collectable":    detail.CollectableAmountPaise,
+					"updated_at":                       now,
+				},
+				"$unset": bson.M{"shipmozo_sync_lease_until": ""},
+			})
+			log.Error("ORDER_SYNC", "Shipmozo financial values do not match local order", "order_id", order.ID)
+			return
+		}
+	}
 	if strings.Contains(providerStatus, "cancel") {
 		_, _ = h.db.Collection("orders").UpdateOne(parent, bson.M{"_id": order.ID}, bson.M{
 			"$set":   bson.M{"shipmozo_push_status": "cancelled", "updated_at": now},
@@ -205,6 +224,10 @@ func (h *Handler) pollShipment(parent context.Context, shipment *models.Shipment
 		h.recordTrackingFailure(parent, shipment, trackErr)
 		return
 	}
+	_, _ = h.db.Collection("ops_anomalies").UpdateOne(parent,
+		bson.M{"_id": "OPS_TRACKING_POLL_FAILED:" + shipment.ID, "active": true},
+		bson.M{"$set": bson.M{"active": false, "resolved_at": now}},
+	)
 	status, terminal := normalizeProviderStatus(snapshot.CurrentStatus)
 	events := mergeTrackingEvents(shipment.Events, snapshot.Events)
 	next := now.Add(withJitter(trackingInterval(status)))

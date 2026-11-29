@@ -28,7 +28,7 @@ import (
 var log = logger.New("PRODUCT", "CATALOG")
 var _ = errcodes.EProdNotFound
 var hsnCodePattern = regexp.MustCompile(`^\d{4,8}$`)
-var requiredCSVColumns = []string{"name", "price", "category", "stock", "weight", "length_cm", "width_cm", "height_cm", "gst_percent", "hsn_code"}
+var requiredCSVColumns = []string{"name", "price_paise", "category", "stock", "weight", "length_cm", "width_cm", "height_cm", "gst_percent", "hsn_code"}
 
 func parseRequiredNonNegativeInt(value string) (int, error) {
 	value = strings.TrimSpace(value)
@@ -1026,12 +1026,15 @@ func (h *Handler) BulkUploadCSV(c *gin.Context) {
 		}
 
 		price := 0
-		if p := getVal("price"); p != "" {
-			fmt.Sscanf(p, "%d", &price)
+		if p := getVal("price_paise"); p != "" {
+			parsed, parseErr := strconv.Atoi(p)
+			if parseErr == nil {
+				price = parsed
+			}
 		}
 		if price <= 0 {
 			failed++
-			errors = append(errors, name+": price must be > 0")
+			errors = append(errors, name+": price_paise must be a positive integer")
 			continue
 		}
 
@@ -1063,7 +1066,7 @@ func (h *Handler) BulkUploadCSV(c *gin.Context) {
 		}
 
 		compareAt := 0
-		if ca := getVal("compare_at_price"); ca != "" {
+		if ca := getVal("compare_at_price_paise"); ca != "" {
 			fmt.Sscanf(ca, "%d", &compareAt)
 		}
 
@@ -1136,7 +1139,7 @@ func (h *Handler) ExportCSV(c *gin.Context) {
 	c.Header("Content-Disposition", "attachment; filename=products.csv")
 
 	writer := csv.NewWriter(c.Writer)
-	writer.Write([]string{"name", "slug", "description", "category", "price", "compare_at_price", "sku", "stock", "weight", "length_cm", "width_cm", "height_cm", "gst_percent", "hsn_code", "tags", "thumbnail", "images"})
+	writer.Write([]string{"name", "slug", "description", "category", "price_paise", "compare_at_price_paise", "sku", "stock", "weight", "length_cm", "width_cm", "height_cm", "gst_percent", "hsn_code", "tags", "thumbnail", "images"})
 
 	for _, p := range products {
 		writer.Write([]string{

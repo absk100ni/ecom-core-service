@@ -16,9 +16,11 @@ import (
 	"time"
 
 	"ecom-core-service/internal/config"
+	"ecom-core-service/internal/invoice"
 	"ecom-core-service/internal/models"
 	"ecom-core-service/internal/order"
 	"ecom-core-service/internal/payment"
+	returnsPkg "ecom-core-service/internal/returns"
 	"ecom-core-service/pkg/errcodes"
 	"ecom-core-service/pkg/logger"
 
@@ -38,11 +40,13 @@ type Handler struct {
 	cfg      *config.Config
 	orderH   *order.Handler
 	paymentH *payment.Handler
+	invoiceH *invoice.Handler
+	returnsH *returnsPkg.Handler
 }
 
 // NewHandler creates a guest checkout handler.
-func NewHandler(db *mongo.Database, cfg *config.Config, orderH *order.Handler, paymentH *payment.Handler) *Handler {
-	return &Handler{db: db, cfg: cfg, orderH: orderH, paymentH: paymentH}
+func NewHandler(db *mongo.Database, cfg *config.Config, orderH *order.Handler, paymentH *payment.Handler, invoiceH *invoice.Handler, returnsH *returnsPkg.Handler) *Handler {
+	return &Handler{db: db, cfg: cfg, orderH: orderH, paymentH: paymentH, invoiceH: invoiceH, returnsH: returnsH}
 }
 
 // ==================== GUEST TOKEN ====================
@@ -234,6 +238,8 @@ func (h *Handler) CreateOrder(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"error": "A product price changed. Return to your cart and review the new total.", "code": errcodes.EOrdCreateFailed.Code})
 		case errors.Is(err, order.ErrCouponInvalid):
 			c.JSON(http.StatusConflict, gin.H{"error": "The coupon is no longer available. Review the total and try again.", "code": errcodes.EOrdCreateFailed.Code})
+		case errors.Is(err, order.ErrFullCODDisabled):
+			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "A positive online advance is required for partial-payment orders", "code": errcodes.EPartCODDisabled.Code})
 		default:
 			log.Error("CREATE", "Guest order creation failed", "err", err.Error())
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create order", "code": errcodes.EOrdCreateFailed.Code})
@@ -359,6 +365,74 @@ func (h *Handler) Abandon(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"paid": o.PaymentStatus == "paid", "status": o.Status})
 }
 
+// Cancel handles POST /api/v1/guest/orders/:id/cancel.
+func (h *Handler) Cancel(c *gin.Context) {
+	orderID := c.Param("id")
+	rawBody, err := c.GetRawData()
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
+		return
+	}
+	var req struct {
+		GuestToken string `json:"guest_token"`
+	}
+	if json.Unmarshal(rawBody, &req) != nil || req.GuestToken == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "guest_token required"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, ok := h.verifyTokenForOrder(c, ctx, orderID, req.GuestToken); !ok {
+		return
+	}
+	c.Request.Body = io.NopCloser(bytes.NewReader(rawBody))
+	c.Set("user_id", "")
+	h.orderH.Cancel(c)
+}
+
+// CreateReturn handles POST /api/v1/guest/orders/:id/return.
+func (h *Handler) CreateReturn(c *gin.Context) {
+	orderID := c.Param("id")
+	rawBody, err := c.GetRawData()
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
+		return
+	}
+	var req struct {
+		GuestToken string `json:"guest_token"`
+	}
+	if json.Unmarshal(rawBody, &req) != nil || req.GuestToken == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "guest_token required"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, ok := h.verifyTokenForOrder(c, ctx, orderID, req.GuestToken); !ok {
+		return
+	}
+	c.Request.Body = io.NopCloser(bytes.NewReader(rawBody))
+	c.Set("user_id", "")
+	h.returnsH.Create(c)
+}
+
+// GetInvoice handles GET /api/v1/guest/orders/:id/invoice using an order-scoped
+// token in a header so it is not leaked through URLs or access logs.
+func (h *Handler) GetInvoice(c *gin.Context) {
+	orderID := c.Param("id")
+	token := c.GetHeader("X-Guest-Token")
+	if token == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "X-Guest-Token header required"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, ok := h.verifyTokenForOrder(c, ctx, orderID, token); !ok {
+		return
+	}
+	c.Set("user_id", "")
+	h.invoiceH.GetInvoice(c)
+}
+
 // ==================== 5. GET /guest/orders/track ====================
 
 // Track handles GET /api/v1/guest/orders/track?order_number=X&phone=Y
@@ -389,6 +463,8 @@ func (h *Handler) Track(c *gin.Context) {
 
 	// Safe subset — no user data, no internal IDs
 	type safeItem struct {
+		ProductID    string `json:"product_id"`
+		VariantID    string `json:"variant_id,omitempty"`
 		Name         string `json:"name"`
 		VariantLabel string `json:"variant_label,omitempty"`
 		Quantity     int    `json:"quantity"`
@@ -397,7 +473,7 @@ func (h *Handler) Track(c *gin.Context) {
 	}
 	items := make([]safeItem, len(o.Items))
 	for i, it := range o.Items {
-		items[i] = safeItem{Name: it.Name, VariantLabel: it.VariantLabel, Quantity: it.Quantity, Image: it.Image, Price: it.Price}
+		items[i] = safeItem{ProductID: it.ProductID, VariantID: it.VariantID, Name: it.Name, VariantLabel: it.VariantLabel, Quantity: it.Quantity, Image: it.Image, Price: it.Price}
 	}
 
 	// Fetch tracking events if shipped
@@ -422,9 +498,13 @@ func (h *Handler) Track(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
+		"order_id":       o.ID,
 		"order_number":   o.OrderNumber,
 		"status":         o.Status,
 		"payment_status": o.PaymentStatus,
+		"payment_plan":   o.PaymentPlan,
+		"cod_collected":  o.CODCollected,
+		"delivered_at":   o.DeliveredAt,
 		"items":          items,
 		"total":          o.Total,
 		"advance_amount": o.AdvanceAmount,

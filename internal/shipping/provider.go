@@ -17,8 +17,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -60,10 +62,13 @@ type ServiceabilityQuote struct {
 }
 
 type ProviderOrderDetail struct {
-	OrderID     string
-	Status      string
-	AWB         string
-	CourierName string
+	OrderID                string
+	Status                 string
+	AWB                    string
+	CourierName            string
+	OrderTotalPaise        int
+	CollectableAmountPaise int
+	ShippingChargesPaise   int
 }
 
 type TrackingSnapshot struct {
@@ -409,10 +414,13 @@ func (p *shipmozoProvider) GetOrderDetail(ctx context.Context, orderID string) (
 		return ProviderOrderDetail{}, fmt.Errorf("shipmozo order detail is empty")
 	}
 	detail := ProviderOrderDetail{
-		OrderID:     recursiveString(orderMap, "order_id", "reference_id"),
-		Status:      recursiveString(orderMap, "order_status", "shipment_status", "current_status", "status"),
-		AWB:         recursiveString(orderMap, "awb_number", "awb", "waybill"),
-		CourierName: recursiveString(orderMap, "courier_company", "courier_company_service", "courier_name", "courier"),
+		OrderID:                recursiveString(orderMap, "order_id", "reference_id"),
+		Status:                 recursiveString(orderMap, "order_status", "shipment_status", "current_status", "status"),
+		AWB:                    recursiveString(orderMap, "awb_number", "awb", "waybill"),
+		CourierName:            recursiveString(orderMap, "courier_company", "courier_company_service", "courier_name", "courier"),
+		OrderTotalPaise:        recursiveMoneyPaise(orderMap, "order_total"),
+		CollectableAmountPaise: recursiveMoneyPaise(orderMap, "collectable_amount", "cod_amount"),
+		ShippingChargesPaise:   recursiveMoneyPaise(orderMap, "total_shipping_charges", "shipping_charges"),
 	}
 	if detail.OrderID == "" {
 		detail.OrderID = orderID
@@ -448,6 +456,43 @@ func recursiveString(value interface{}, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+func recursiveMoneyPaise(value interface{}, keys ...string) int {
+	switch typed := value.(type) {
+	case map[string]interface{}:
+		for _, key := range keys {
+			if raw, ok := typed[key]; ok {
+				var amount float64
+				switch v := raw.(type) {
+				case string:
+					parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+					if err == nil {
+						amount = parsed
+					} else {
+						continue
+					}
+				case float64:
+					amount = v
+				default:
+					continue
+				}
+				return int(math.Round(amount * 100))
+			}
+		}
+		for _, nested := range typed {
+			if amount := recursiveMoneyPaise(nested, keys...); amount != 0 {
+				return amount
+			}
+		}
+	case []interface{}:
+		for _, nested := range typed {
+			if amount := recursiveMoneyPaise(nested, keys...); amount != 0 {
+				return amount
+			}
+		}
+	}
+	return 0
 }
 
 // Track — GET /track-order?awb_number=...

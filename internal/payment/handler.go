@@ -45,9 +45,17 @@ func (h *Handler) WithNotifier(n *notify.Notifier) *Handler { h.notifier = n; re
 // ==================== GATEWAY ROUTER ====================
 
 func (h *Handler) activeGateway() string {
-	gw := h.cfg.PaymentGateway
+	gw := strings.ToLower(strings.TrimSpace(h.cfg.PaymentGateway))
+	if h.cfg.Environment == "production" {
+		if gw == "razorpay" && h.cfg.RazorpayKeyID != "" && h.cfg.RazorpaySecret != "" {
+			return "razorpay"
+		}
+		log.ErrorWithCode("GATEWAY", errcodes.EPayCreateFailed.Code,
+			"Production launch requires configured Razorpay", "configured_gateway", gw)
+		return "unconfigured"
+	}
 
-	// Honor the explicitly configured gateway when its credentials are present.
+	// Development can exercise each sandbox integration explicitly.
 	if gw == "stripe" && h.cfg.StripeSecretKey != "" {
 		return "stripe"
 	}
@@ -56,15 +64,6 @@ func (h *Handler) activeGateway() string {
 	}
 	if gw == "razorpay" && h.cfg.RazorpayKeyID != "" {
 		return "razorpay"
-	}
-
-	// Never fall back to a mock gateway in production. A checkout that reports
-	// success without collecting payment creates an unpaid order that looks paid
-	// to the customer.
-	if h.cfg.Environment == "production" {
-		log.ErrorWithCode("GATEWAY", errcodes.EPayCreateFailed.Code,
-			"Configured payment gateway has no credentials in production", "configured_gateway", gw)
-		return "unconfigured"
 	}
 
 	// Development only: prefer whichever sandbox credential set is available,
@@ -266,7 +265,11 @@ func (h *Handler) Create(c *gin.Context) {
 
 	// For partial payment, charge only the advance_amount
 	chargeAmount := order.Total
-	if order.PaymentPlan == "partial" && order.AdvanceAmount > 0 {
+	if order.PaymentPlan == "partial" {
+		if order.AdvanceAmount <= 0 {
+			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "Partial-payment order has no valid online advance", "code": errcodes.EPartCODDisabled.Code})
+			return
+		}
 		chargeAmount = order.AdvanceAmount
 	}
 
@@ -283,7 +286,7 @@ func (h *Handler) Create(c *gin.Context) {
 	// create several independently payable gateway orders for one store order.
 	var existing models.Payment
 	if err := h.db.Collection("payments").FindOne(ctx, bson.M{
-		"order_id": order.ID, "user_id": userID, "status": "created",
+		"order_id": order.ID, "user_id": userID, "status": bson.M{"$in": []string{"created", "failed"}},
 		"$or": []bson.M{{"method": gateway}, {"method": bson.M{"$exists": false}}},
 	}).Decode(&existing); err == nil {
 		response := gin.H{
@@ -568,9 +571,12 @@ func (h *Handler) verifyRazorpay(c *gin.Context, ctx context.Context, userID, rz
 		return
 	}
 
-	h.markPaymentPaid(ctx, payment.ID, payment.OrderID, rzpPaymentID)
+	if !h.reconcileCapturedPayment(&payment, rzpPaymentID) {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Payment was captured but durable reconciliation is pending", "code": errcodes.EPayVerifyFailed.Code})
+		return
+	}
 	log.Info("VERIFY", "Razorpay payment verified", "payment_id", payment.ID, "order_id", payment.OrderID)
-	h.writePaymentVerificationOutcome(c, ctx, &payment, "razorpay")
+	h.writePaymentVerificationOutcome(c, &payment, "razorpay")
 }
 
 func (h *Handler) verifyCashfree(c *gin.Context, ctx context.Context, userID, orderID string) {
@@ -600,9 +606,12 @@ func (h *Handler) verifyCashfree(c *gin.Context, ctx context.Context, userID, or
 		return
 	}
 
-	h.markPaymentPaid(ctx, payment.ID, payment.OrderID, "cf_"+orderID)
+	if !h.reconcileCapturedPayment(&payment, "cf_"+orderID) {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Payment was captured but durable reconciliation is pending", "code": errcodes.EPayVerifyFailed.Code})
+		return
+	}
 	log.Info("VERIFY", "Cashfree payment verified", "payment_id", payment.ID, "order_id", payment.OrderID)
-	h.writePaymentVerificationOutcome(c, ctx, &payment, "cashfree")
+	h.writePaymentVerificationOutcome(c, &payment, "cashfree")
 }
 
 // rejectIfOrderInvalid checks if an order is in a terminal state (cancelled/expired)
@@ -622,7 +631,46 @@ func (h *Handler) rejectIfOrderInvalid(c *gin.Context, ctx context.Context, orde
 	return false
 }
 
-func (h *Handler) writePaymentVerificationOutcome(c *gin.Context, ctx context.Context, payment *models.Payment, gateway string) {
+func (h *Handler) flagPaymentReconciliation(orderID string, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	message := "payment record could not be reconciled"
+	if err != nil {
+		message = err.Error()
+	}
+	_, _ = h.db.Collection("orders").UpdateOne(ctx, bson.M{"_id": orderID}, bson.M{"$set": bson.M{
+		"payment_reconciliation_required": true, "payment_reconciliation_error": message, "updated_at": time.Now(),
+	}})
+}
+
+func (h *Handler) reconcileCapturedPayment(payment *models.Payment, gatewayPaymentID string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	h.markPaymentPaid(ctx, payment.ID, payment.OrderID, gatewayPaymentID)
+	return h.paymentOutcomeDurable(ctx, payment.ID, payment.OrderID)
+}
+
+func (h *Handler) paymentOutcomeDurable(ctx context.Context, paymentID, orderID string) bool {
+	var order models.Order
+	if err := h.db.Collection("orders").FindOne(ctx, bson.M{"_id": orderID}).Decode(&order); err != nil {
+		return false
+	}
+	var payment models.Payment
+	if err := h.db.Collection("payments").FindOne(ctx, bson.M{"_id": paymentID}).Decode(&payment); err != nil {
+		return false
+	}
+	if order.PaymentStatus == "paid" {
+		return payment.Status == "paid"
+	}
+	if order.PaymentStatus == "refund_pending" || order.PaymentStatus == "refunded" {
+		return payment.Status == "refund_processing" || payment.Status == "refunded"
+	}
+	return false
+}
+
+func (h *Handler) writePaymentVerificationOutcome(c *gin.Context, payment *models.Payment, gateway string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	var order models.Order
 	if err := h.db.Collection("orders").FindOne(ctx, bson.M{"_id": payment.OrderID}).Decode(&order); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Payment was captured but the order could not be loaded", "code": errcodes.EPayVerifyFailed.Code})
@@ -653,7 +701,7 @@ func (h *Handler) refundUnfulfillablePayment(ctx context.Context, order *models.
 	}
 
 	claim, err := h.db.Collection("payments").UpdateOne(ctx,
-		bson.M{"_id": paymentID, "status": "created"},
+		bson.M{"_id": paymentID, "status": bson.M{"$in": []string{"created", "failed"}}},
 		bson.M{"$set": bson.M{"status": "refund_processing", "razorpay_payment_id": gatewayPaymentID, "updated_at": time.Now()}},
 	)
 	if err != nil || claim.MatchedCount == 0 {
@@ -741,6 +789,19 @@ func (h *Handler) markPaymentPaid(ctx context.Context, paymentID, orderID, gatew
 		return false
 	}
 
+	if pre.PaymentStatus == "paid" {
+		result, updateErr := h.db.Collection("payments").UpdateOne(ctx, bson.M{"_id": paymentID}, bson.M{"$set": bson.M{
+			"razorpay_payment_id": gatewayPaymentID, "status": "paid", "updated_at": now,
+		}})
+		if updateErr != nil || result.MatchedCount == 0 {
+			h.flagPaymentReconciliation(orderID, updateErr)
+		} else {
+			_, _ = h.db.Collection("orders").UpdateOne(ctx, bson.M{"_id": orderID}, bson.M{"$unset": bson.M{"payment_reconciliation_required": "", "payment_reconciliation_error": ""}})
+			h.completePaidSideEffects(ctx, orderID, now)
+		}
+		return false
+	}
+
 	// Cancelled orders stay cancelled. A late capture is refunded and never
 	// resurrects stock or fulfillment.
 	if pre.Status == "cancelled" {
@@ -788,36 +849,49 @@ func (h *Handler) markPaymentPaid(ctx context.Context, paymentID, orderID, gatew
 		return false
 	}
 
-	// Keep the payment record in sync after the order transition succeeds.
-	h.db.Collection("payments").UpdateOne(ctx, bson.M{"_id": paymentID}, bson.M{"$set": bson.M{
+	// Keep the payment record in sync after the order transition succeeds. A
+	// captured payment is not durably reconciled until both records agree.
+	paymentResult, paymentErr := h.db.Collection("payments").UpdateOne(ctx, bson.M{"_id": paymentID}, bson.M{"$set": bson.M{
 		"razorpay_payment_id": gatewayPaymentID, "status": "paid", "updated_at": now,
 	}})
-
-	// First transition to paid: clear the customer's cart (kept intact until now so a
-	// dismissed payment returns them to an unchanged checkout) and fire the
-	// order-confirmed notification exactly once.
-	// markPaymentPaid is the single funnel for every success path (verify + webhooks).
-	var order models.Order
-	if err := h.db.Collection("orders").FindOne(ctx, bson.M{"_id": orderID}).Decode(&order); err == nil {
-		// Guest orders have no server cart — skip cart-clear when UserID is empty.
-		if order.UserID != "" {
-			h.db.Collection("carts").UpdateOne(ctx, bson.M{"user_id": order.UserID},
-				bson.M{"$set": bson.M{"items": []models.CartItem{}, "updated_at": now}})
-		}
-		if order.ShippingAddress.Phone != "" {
-			utils.SendPaymentConfirmSMS(order.ShippingAddress.Phone, order.OrderNumber, order.Total)
-		}
-		if h.notifier != nil {
-			// Guests have no user record: pass an empty user — the email channel
-			// skips on empty address, WhatsApp uses order.ShippingAddress.Phone.
-			var user models.User
-			if order.UserID != "" {
-				h.db.Collection("users").FindOne(ctx, bson.M{"_id": order.UserID}).Decode(&user)
-			}
-			h.notifier.OrderConfirmed(&order, &user)
-		}
+	if paymentErr != nil || paymentResult.MatchedCount == 0 {
+		h.flagPaymentReconciliation(orderID, paymentErr)
+		log.Error("MARK_PAID", "Order is paid but payment record reconciliation failed", "order_id", orderID, "payment_id", paymentID, "err", paymentErr)
+		return false
 	}
+	_, _ = h.db.Collection("orders").UpdateOne(ctx, bson.M{"_id": orderID}, bson.M{"$unset": bson.M{"payment_reconciliation_required": "", "payment_reconciliation_error": ""}})
+
+	h.completePaidSideEffects(ctx, orderID, now)
 	return true
+}
+
+func (h *Handler) completePaidSideEffects(ctx context.Context, orderID string, now time.Time) {
+	claim, claimErr := h.db.Collection("orders").UpdateOne(ctx,
+		bson.M{"_id": orderID, "payment_side_effects_completed": bson.M{"$ne": true}},
+		bson.M{"$set": bson.M{"payment_side_effects_completed": true, "updated_at": now}},
+	)
+	if claimErr != nil || claim.MatchedCount == 0 {
+		return
+	}
+	var order models.Order
+	if err := h.db.Collection("orders").FindOne(ctx, bson.M{"_id": orderID}).Decode(&order); err != nil {
+		_, _ = h.db.Collection("orders").UpdateOne(context.Background(), bson.M{"_id": orderID}, bson.M{"$unset": bson.M{"payment_side_effects_completed": ""}})
+		return
+	}
+	if order.UserID != "" {
+		_, _ = h.db.Collection("carts").UpdateOne(ctx, bson.M{"user_id": order.UserID},
+			bson.M{"$set": bson.M{"items": []models.CartItem{}, "updated_at": now}})
+	}
+	if order.ShippingAddress.Phone != "" {
+		utils.SendPaymentConfirmSMS(order.ShippingAddress.Phone, order.OrderNumber, order.Total)
+	}
+	if h.notifier != nil {
+		var user models.User
+		if order.UserID != "" {
+			_ = h.db.Collection("users").FindOne(ctx, bson.M{"_id": order.UserID}).Decode(&user)
+		}
+		h.notifier.OrderConfirmed(&order, &user)
+	}
 }
 
 // razorpayRefund issues a full/partial refund for a captured Razorpay payment.
@@ -942,7 +1016,10 @@ func (h *Handler) stripeWebhook(c *gin.Context, body []byte) {
 						h.recordPaymentValidationMismatch(&p, evidence, validationErr)
 						log.WarnWithCode("WEBHOOK", errcodes.EPayWebhookFailed.Code, "Stripe webhook payment validation failed", "order_id", p.OrderID, "reason", validationErr.Error())
 					} else {
-						h.markPaymentPaid(ctx, p.ID, p.OrderID, data.Object.ID)
+						if !h.reconcileCapturedPayment(&p, data.Object.ID) {
+							c.JSON(http.StatusInternalServerError, gin.H{"error": "Payment reconciliation failed"})
+							return
+						}
 						log.Info("WEBHOOK", "Stripe payment_intent.succeeded", "order_id", p.OrderID, "pi_id", data.Object.ID)
 					}
 				}
@@ -960,8 +1037,8 @@ func (h *Handler) stripeWebhook(c *gin.Context, body []byte) {
 			orderID := data.Object.Metadata["order_id"]
 			if orderID != "" {
 				h.db.Collection("payments").UpdateOne(ctx,
-					bson.M{"order_id": orderID, "razorpay_order_id": data.Object.ID, "status": "created"},
-					bson.M{"$set": bson.M{"status": "failed", "updated_at": time.Now()}})
+					bson.M{"order_id": orderID, "razorpay_order_id": data.Object.ID, "status": bson.M{"$in": []string{"created", "failed"}}},
+					bson.M{"$set": bson.M{"last_failure_at": time.Now(), "updated_at": time.Now()}})
 				log.Warn("WEBHOOK", "Stripe payment_intent.payment_failed", "order_id", orderID, "pi_id", data.Object.ID)
 			}
 		}
@@ -1019,7 +1096,10 @@ func (h *Handler) razorpayWebhook(c *gin.Context, body []byte) {
 						h.recordPaymentValidationMismatch(&p, evidence, validationErr)
 						log.WarnWithCode("WEBHOOK", errcodes.EPayWebhookFailed.Code, "Razorpay webhook payment validation failed", "order_id", p.OrderID, "reason", validationErr.Error())
 					} else {
-						h.markPaymentPaid(ctx, p.ID, p.OrderID, entity.ID)
+						if !h.reconcileCapturedPayment(&p, entity.ID) {
+							c.JSON(http.StatusInternalServerError, gin.H{"error": "Payment reconciliation failed"})
+							return
+						}
 						log.Info("WEBHOOK", "Razorpay payment captured", "order_id", p.OrderID)
 					}
 				}
@@ -1070,7 +1150,10 @@ func (h *Handler) cashfreeWebhook(c *gin.Context, body []byte) {
 					if gatewayPaymentID == "" {
 						gatewayPaymentID = "cf_" + evidenceData.OrderID
 					}
-					h.markPaymentPaid(ctx, p.ID, p.OrderID, gatewayPaymentID)
+					if !h.reconcileCapturedPayment(&p, gatewayPaymentID) {
+						c.JSON(http.StatusInternalServerError, gin.H{"error": "Payment reconciliation failed"})
+						return
+					}
 					log.Info("WEBHOOK", "Cashfree payment confirmed", "order_id", p.OrderID)
 				}
 			}
@@ -1123,9 +1206,12 @@ func (h *Handler) verifyStripe(c *gin.Context, ctx context.Context, userID, orde
 		return
 	}
 
-	h.markPaymentPaid(ctx, payment.ID, payment.OrderID, paymentIntentID)
+	if !h.reconcileCapturedPayment(&payment, paymentIntentID) {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Payment was captured but durable reconciliation is pending", "code": errcodes.EPayVerifyFailed.Code})
+		return
+	}
 	log.Info("VERIFY", "Stripe payment verified", "payment_id", payment.ID, "order_id", payment.OrderID)
-	h.writePaymentVerificationOutcome(c, ctx, &payment, "stripe")
+	h.writePaymentVerificationOutcome(c, &payment, "stripe")
 }
 
 // ==================== UTILS ====================

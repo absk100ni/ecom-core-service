@@ -8,6 +8,12 @@ func TestValidateProductionAllowsDevelopment(t *testing.T) {
 	}
 }
 
+func TestValidateProductionRejectsUnknownEnvironment(t *testing.T) {
+	if err := ValidateProduction(&Config{Environment: "prod"}); err == nil {
+		t.Fatal("unknown environment must not bypass production validation")
+	}
+}
+
 func TestValidateProductionRejectsUnsafeConfiguration(t *testing.T) {
 	cfg := &Config{Environment: "production", PaymentGateway: "razorpay", CORSOrigins: "*", JWTSecret: "dev-secret-key", GuestTokenSecret: "dev-guest-secret"}
 	if err := ValidateProduction(cfg); err == nil {
@@ -33,7 +39,8 @@ func TestValidateProductionRejectsSharedGuestSecretAndUnsupportedGateway(t *test
 func TestValidateProductionAcceptsCompleteConfiguration(t *testing.T) {
 	cfg := &Config{
 		Environment: "production", BindHost: "0.0.0.0", BindHostSet: true, CheckoutEnabled: false, CheckoutEnabledSet: true,
-		JWTSecret: "strong-jwt", GuestTokenSecret: "strong-guest", GoogleClientID: "google-client", CORSOrigins: "https://lucubraelec.in",
+		JWTSecret: "jwt-secret-32-characters-minimum-123", GuestTokenSecret: "guest-secret-32-characters-minimum", GoogleClientID: "google-client", CORSOrigins: "https://lucubraelec.in",
+		PartialPaymentEnabled: true, PartialPaymentDefaultPercent: 20, AllowFullCOD: false,
 		PaymentGateway: "razorpay", RazorpayKeyID: "configured", RazorpaySecret: "configured", RazorpayWebhookSecret: "configured",
 		ShipmozoPublicKey: "configured", ShipmozoPrivateKey: "configured", ShipmozoWarehouseID: "configured", ShippingWebhookToken: "configured",
 		S3Bucket: "assets", S3Region: "ap-south-1", S3PublicBaseURL: "https://assets.example.com",

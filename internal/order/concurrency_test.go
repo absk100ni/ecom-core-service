@@ -2,6 +2,7 @@ package order
 
 import (
 	"context"
+	"errors"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -165,6 +166,20 @@ func TestLegacyIdempotencyOrderIsBackfilledOnlyForOwner(t *testing.T) {
 	}
 	if stored.IdempotencyOwner != "user:user-a" {
 		t.Fatalf("legacy owner was not backfilled: %+v", stored)
+	}
+}
+
+func TestZeroAdvancePartialPlanIsRejected(t *testing.T) {
+	db := concurrencyDB(t)
+	ctx := context.Background()
+	product := models.Product{ID: "cod-product", Name: "Switch", Category: "test", Price: 5000, Stock: 1, SKU: "COD-1", IsActive: true, Variants: []models.Variant{}, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	if _, err := db.Collection("products").InsertOne(ctx, product); err != nil {
+		t.Fatal(err)
+	}
+	handler := &Handler{db: db, cfg: &config.Config{PartialPaymentEnabled: true, PartialPaymentDefaultPercent: 0, AllowFullCOD: false}}
+	_, _, _, err := handler.buildOrder(ctx, "user", []models.CartItem{{ProductID: product.ID, Name: product.Name, Price: product.Price, Quantity: 1}}, models.Address{}, "", "", "partial", false, "key-123456789012")
+	if !errors.Is(err, ErrFullCODDisabled) {
+		t.Fatalf("error = %v, want ErrFullCODDisabled", err)
 	}
 }
 

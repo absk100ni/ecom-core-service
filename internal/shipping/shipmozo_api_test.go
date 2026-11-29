@@ -190,14 +190,14 @@ func TestShipmozoGetOrderDetailFindsManualAssignment(t *testing.T) {
 		if r.URL.Path != "/get-order-detail/provider-1" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
-		w.Write([]byte(`{"result":"1","message":"Success","data":[{"order_id":"provider-1","order_status":"ASSIGNED","shipping_details":[{"awb_number":"AWB123","courier_company":"Delhivery"}]}]}`))
+		w.Write([]byte(`{"result":"1","message":"Success","data":[{"order_id":"provider-1","order_status":"ASSIGNED","order_total":"1250.00","collectable_amount":"250.00","total_shipping_charges":"50.00","shipping_details":[{"awb_number":"AWB123","courier_company":"Delhivery"}]}]}`))
 	}))
 	defer srv.Close()
 	detail, err := testProvider(srv.URL).GetOrderDetail(context.Background(), "provider-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if detail.OrderID != "provider-1" || detail.Status != "ASSIGNED" || detail.AWB != "AWB123" || detail.CourierName != "Delhivery" {
+	if detail.OrderID != "provider-1" || detail.Status != "ASSIGNED" || detail.AWB != "AWB123" || detail.CourierName != "Delhivery" || detail.OrderTotalPaise != 125000 || detail.CollectableAmountPaise != 25000 || detail.ShippingChargesPaise != 5000 {
 		t.Fatalf("unexpected detail: %+v", detail)
 	}
 }

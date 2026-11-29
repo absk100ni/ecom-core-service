@@ -86,6 +86,10 @@
 - `OPS_PAYMENT_PENDING_STALE`: payment window exceeded.
 - `OPS_PAYMENT_ORDER_MISMATCH`: provider/local order states may disagree.
 - `OPS_PAYMENT_AMOUNT_MISMATCH`: provider amount, currency, or order identity differs from the stored payment; fulfillment is blocked pending reconciliation.
+- `OPS_PAYMENT_RECONCILIATION_REQUIRED`: captured provider payment and local payment record disagree; fulfillment remains blocked.
+- `OPS_REFUND_RECONCILIATION_REQUIRED`: refund outcome must be verified at the provider before retrying.
+- `OPS_SHIPMENT_RECONCILIATION_REQUIRED`: Shipmozo and local shipment state disagree; do not create another shipment.
+- `OPS_SHIPMOZO_SYNC_FAILED`: manual courier assignment repeatedly failed to synchronize from Shipmozo.
 - `OPS_SHIPMENT_MISSING`: confirmed order has no shipment after the configured threshold.
 - `OPS_SHIPMENT_AWB_MISSING`: shipment exists without an AWB.
 - `OPS_SHIPMENT_CANCELLATION_MISMATCH`: local cancellation was blocked until Shipmozo cancellation is confirmed.
