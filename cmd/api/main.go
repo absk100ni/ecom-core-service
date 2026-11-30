@@ -459,6 +459,7 @@ func ensureIndexes(db *mongo.Database) {
 		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "user_id", Value: 1}, {Key: "created_at", Value: -1}}}},
 		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "order_number", Value: 1}}, Options: options.Index().SetUnique(true)}},
 		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "status", Value: 1}}}},
+		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "status", Value: 1}, {Key: "shipmozo_sync_at", Value: 1}}, Options: options.Index().SetName("order_shipmozo_sync_due")}},
 		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "payment_status", Value: 1}}}},
 		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "created_at", Value: -1}}}},
 		{"payments", mongo.IndexModel{Keys: bson.D{{Key: "order_id", Value: 1}}}},

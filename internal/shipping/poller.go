@@ -16,11 +16,10 @@ import (
 )
 
 const (
-	trackingWakeInterval      = 1 * time.Minute
-	assignmentSyncInterval    = 2 * time.Minute
-	customerRefreshStaleAfter = 2 * time.Minute
-	trackingBatchSize         = 25
-	trackingConcurrency       = 3
+	trackingWakeInterval   = 5 * time.Minute
+	assignmentSyncInterval = 10 * time.Minute
+	trackingBatchSize      = 25
+	trackingConcurrency    = 3
 )
 
 func (h *Handler) StartTrackingPoller(ctx context.Context) {
@@ -38,7 +37,6 @@ func (h *Handler) StartTrackingPoller(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				h.backfillTrackingURLs(ctx)
 				h.syncPushedOrders(ctx)
 				h.pollTrackingBatch(ctx)
 			}
@@ -390,15 +388,11 @@ func normalizeProviderStatus(raw string) (string, bool) {
 func trackingInterval(status string) time.Duration {
 	switch status {
 	case "out_for_delivery":
-		return 10 * time.Minute
-	case "booked":
-		return 10 * time.Minute
-	case "in_transit", "picked_up":
 		return 30 * time.Minute
-	case "delivery_failed":
-		return 30 * time.Minute
-	case "rto_in_transit":
+	case "booked", "in_transit", "picked_up", "delivery_failed":
 		return 60 * time.Minute
+	case "rto_in_transit":
+		return 2 * time.Hour
 	default:
 		return 60 * time.Minute
 	}

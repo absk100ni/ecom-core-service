@@ -546,12 +546,6 @@ func (h *Handler) Track(c *gin.Context) {
 				LastUpdated:          shipment.LastTrackingPollAt,
 				Events:               shipment.Events,
 			}
-			// A guest viewing an active order signals demand for a fresher snapshot.
-			// The leased background poller still owns the provider call, preventing
-			// browser refreshes from creating a Shipmozo request stampede.
-			if !shipment.TrackingTerminal && (shipment.LastTrackingPollAt == nil || time.Since(*shipment.LastTrackingPollAt) > 2*time.Minute) {
-				_, _ = h.db.Collection("shipments").UpdateOne(ctx, bson.M{"_id": shipment.ID}, bson.M{"$set": bson.M{"next_tracking_poll_at": time.Now()}})
-			}
 		}
 	}
 

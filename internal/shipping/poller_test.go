@@ -37,17 +37,20 @@ func TestNormalizeProviderStatus(t *testing.T) {
 }
 
 func TestAdaptiveTrackingIntervals(t *testing.T) {
-	if trackingWakeInterval != time.Minute || assignmentSyncInterval != 2*time.Minute || customerRefreshStaleAfter != 2*time.Minute {
-		t.Fatal("customer-visible tracking cadence changed unexpectedly")
+	if trackingWakeInterval != 5*time.Minute || assignmentSyncInterval != 10*time.Minute {
+		t.Fatal("background tracking cadence changed unexpectedly")
 	}
-	if trackingInterval("booked") != 10*time.Minute {
-		t.Fatal("booked shipments should poll every 10 minutes while awaiting pickup")
+	if trackingInterval("booked") != time.Hour {
+		t.Fatal("booked shipments should poll hourly while awaiting pickup")
 	}
-	if trackingInterval("in_transit") != 30*time.Minute {
-		t.Fatal("in transit should poll every 30 minutes")
+	if trackingInterval("in_transit") != time.Hour {
+		t.Fatal("in-transit shipments should poll hourly")
 	}
-	if trackingInterval("out_for_delivery") != 10*time.Minute {
-		t.Fatal("out for delivery should poll every 10 minutes")
+	if trackingInterval("out_for_delivery") != 30*time.Minute {
+		t.Fatal("out-for-delivery shipments should poll every 30 minutes")
+	}
+	if trackingInterval("rto_in_transit") != 2*time.Hour {
+		t.Fatal("return-to-origin shipments should poll every two hours")
 	}
 	if trackingBackoff(1) != 30*time.Minute || trackingBackoff(4) != 4*time.Hour || trackingBackoff(20) != 4*time.Hour {
 		t.Fatal("unexpected backoff schedule")
