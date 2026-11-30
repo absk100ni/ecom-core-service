@@ -43,7 +43,7 @@ func TestShipmozoCreateShipment_TwoStepFlow(t *testing.T) {
 			w.Write([]byte(`{"result":1,"message":"ok","data":{"order_id":"SMZ-777"}}`))
 		case "/auto-assign-order":
 			json.Unmarshal(raw, &assignBody)
-			w.Write([]byte(`{"result":1,"data":{"awb_number":"AWB123456","courier_name":"Delhivery","tracking_url":"https://t.example/AWB123456"}}`))
+			w.Write([]byte(`{"result":1,"data":{"awb_number":"AWB123456","courier_name":"Delhivery"}}`))
 		default:
 			w.WriteHeader(404)
 		}
@@ -99,6 +99,20 @@ func TestShipmozoCreateShipment_TwoStepFlow(t *testing.T) {
 	}
 	if res.AWB != "AWB123456" || res.CourierName != "Delhivery" {
 		t.Errorf("result = %+v", res)
+	}
+	if res.TrackingURL != "https://panel.shipmozo.com/track-order?uid=pub-test&awb=AWB123456" {
+		t.Errorf("tracking URL = %q", res.TrackingURL)
+	}
+}
+
+func TestShipmozoPublicTrackingURL(t *testing.T) {
+	got := shipmozoPublicTrackingURL("public key", "AWB/123")
+	want := "https://panel.shipmozo.com/track-order?uid=public+key&awb=AWB%2F123"
+	if got != want {
+		t.Fatalf("tracking URL = %q, want %q", got, want)
+	}
+	if shipmozoPublicTrackingURL("", "AWB123") != "" || shipmozoPublicTrackingURL("pub", "") != "" {
+		t.Fatal("tracking URL must be empty when the public key or AWB is missing")
 	}
 }
 

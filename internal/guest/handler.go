@@ -517,6 +517,7 @@ func (h *Handler) Track(c *gin.Context) {
 	var tracking *struct {
 		AWB         string                 `json:"awb,omitempty"`
 		CourierName string                 `json:"courier_name,omitempty"`
+		TrackingURL string                 `json:"tracking_url,omitempty"`
 		Events      []models.TrackingEvent `json:"events,omitempty"`
 	}
 	if o.ShipmentID != "" {
@@ -525,10 +526,12 @@ func (h *Handler) Track(c *gin.Context) {
 			tracking = &struct {
 				AWB         string                 `json:"awb,omitempty"`
 				CourierName string                 `json:"courier_name,omitempty"`
+				TrackingURL string                 `json:"tracking_url,omitempty"`
 				Events      []models.TrackingEvent `json:"events,omitempty"`
 			}{
 				AWB:         shipment.AWB,
 				CourierName: shipment.CourierName,
+				TrackingURL: shipment.TrackingURL,
 				Events:      shipment.Events,
 			}
 		}

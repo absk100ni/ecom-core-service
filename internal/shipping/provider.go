@@ -128,6 +128,18 @@ func NewShipmozoProvider(cfg *config.Config) CourierProvider {
 	}
 }
 
+// shipmozoPublicTrackingURL builds Shipmozo's customer-facing branded tracking
+// page. The uid is the account public key; the private API key must never be
+// exposed in a browser URL.
+func shipmozoPublicTrackingURL(publicKey, awb string) string {
+	publicKey = strings.TrimSpace(publicKey)
+	awb = strings.TrimSpace(awb)
+	if publicKey == "" || awb == "" {
+		return ""
+	}
+	return "https://panel.shipmozo.com/track-order?uid=" + url.QueryEscape(publicKey) + "&awb=" + url.QueryEscape(awb)
+}
+
 func (p *shipmozoProvider) doRequest(ctx context.Context, method, path string, body interface{}) ([]byte, error) {
 	var reqBody io.Reader
 	if body != nil {
@@ -382,7 +394,7 @@ func (p *shipmozoProvider) CreateShipment(ctx context.Context, req ShipmentReque
 	if awb == "" {
 		return ShipmentResult{}, fmt.Errorf("no AWB in shipmozo response (order pushed as %s)", providerOrderID)
 	}
-	result := ShipmentResult{ProviderOrderID: providerOrderID, AWB: awb, CourierName: extractString(assignResp, "courier_name", "courier", "courier_partner"), TrackingURL: extractString(assignResp, "tracking_url", "track_url"), LabelURL: extractString(assignResp, "label_url", "label")}
+	result := ShipmentResult{ProviderOrderID: providerOrderID, AWB: awb, CourierName: extractString(assignResp, "courier_name", "courier", "courier_partner"), TrackingURL: shipmozoPublicTrackingURL(p.publicKey, awb), LabelURL: extractString(assignResp, "label_url", "label")}
 	if result.LabelURL == "" {
 		result.LabelURL = p.baseURL + "/get-order-label/" + url.PathEscape(awb)
 	}

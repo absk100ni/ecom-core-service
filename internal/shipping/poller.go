@@ -144,9 +144,10 @@ func (h *Handler) syncPushedOrder(parent context.Context, order *models.Order) {
 	if status == "" {
 		status = "booked"
 	}
+	trackingURL := shipmozoPublicTrackingURL(h.cfg.ShipmozoPublicKey, detail.AWB)
 	shipment := models.Shipment{
 		ID: uuid.NewString(), OrderID: order.ID, Provider: "shipmozo", AWB: detail.AWB,
-		CourierName: detail.CourierName, Status: status, ProviderStatus: detail.Status,
+		CourierName: detail.CourierName, TrackingURL: trackingURL, Status: status, ProviderStatus: detail.Status,
 		NextTrackingPollAt: now, TrackingTerminal: terminal, CreatedAt: now, UpdatedAt: now,
 	}
 	_, insertErr := h.db.Collection("shipments").InsertOne(parent, shipment)
@@ -160,9 +161,23 @@ func (h *Handler) syncPushedOrder(parent context.Context, order *models.Order) {
 		if findErr := h.db.Collection("shipments").FindOne(parent, bson.M{"order_id": order.ID}).Decode(&shipment); findErr != nil {
 			return
 		}
+		// Never silently replace an already-recorded AWB. A mismatch can mean the
+		// courier was reassigned in Shipmozo and requires operator reconciliation.
+		if strings.TrimSpace(shipment.AWB) != strings.TrimSpace(detail.AWB) {
+			_, _ = h.db.Collection("orders").UpdateOne(parent, bson.M{"_id": order.ID}, bson.M{"$set": bson.M{
+				"shipment_reconciliation_required": true,
+				"shipment_reconciliation_error":    "Shipmozo AWB does not match the locally recorded shipment AWB",
+				"updated_at":                       now,
+			}})
+			return
+		}
+		if shipment.TrackingURL == "" {
+			shipment.TrackingURL = trackingURL
+			_, _ = h.db.Collection("shipments").UpdateOne(parent, bson.M{"_id": shipment.ID}, bson.M{"$set": bson.M{"tracking_url": trackingURL, "updated_at": now}})
+		}
 	}
 	_, _ = h.db.Collection("orders").UpdateOne(parent, bson.M{"_id": order.ID}, bson.M{
-		"$set":   bson.M{"shipment_id": shipment.ID, "tracking_id": shipment.AWB, "shipmozo_push_status": "courier_assigned", "updated_at": now},
+		"$set":   bson.M{"shipment_id": shipment.ID, "tracking_id": shipment.AWB, "tracking_url": shipment.TrackingURL, "shipmozo_push_status": "courier_assigned", "updated_at": now},
 		"$unset": bson.M{"shipmozo_sync_lease_until": "", "shipmozo_sync_at": ""},
 	})
 	h.updateOrderFromTracking(parent, order.ID, status, now)
