@@ -15,10 +15,18 @@ import (
 )
 
 const (
-	WebsiteMaintenance   = "website_maintenance"
-	PhoneLoginEnabled    = "phone_login_enabled"
-	GuestCheckoutEnabled = "guest_checkout_enabled"
+	WebsiteMaintenance        = "website_maintenance"
+	PhoneLoginEnabled         = "phone_login_enabled"
+	GuestCheckoutEnabled      = "guest_checkout_enabled"
+	FreeShippingBannerEnabled = "free_shipping_banner_enabled"
 )
+
+var seededFlags = map[string]bool{
+	WebsiteMaintenance:        false,
+	PhoneLoginEnabled:         false,
+	GuestCheckoutEnabled:      false,
+	FreeShippingBannerEnabled: true,
+}
 
 var keyPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{2,63}$`)
 
@@ -33,8 +41,8 @@ type Service struct {
 
 func New(db *mongo.Database, cfg *config.Config) *Service { return &Service{db: db, cfg: cfg} }
 func (s *Service) Seed(ctx context.Context) error {
-	for _, key := range []string{WebsiteMaintenance, PhoneLoginEnabled, GuestCheckoutEnabled} {
-		if _, err := s.db.Collection("feature_flags").UpdateOne(ctx, bson.M{"_id": key}, bson.M{"$setOnInsert": bson.M{"enabled": false}}, options.Update().SetUpsert(true)); err != nil {
+	for key, enabled := range seededFlags {
+		if _, err := s.db.Collection("feature_flags").UpdateOne(ctx, bson.M{"_id": key}, bson.M{"$setOnInsert": bson.M{"enabled": enabled}}, options.Update().SetUpsert(true)); err != nil {
 			return err
 		}
 	}
