@@ -6,48 +6,51 @@ import (
 	"ecom-core-service/internal/models"
 )
 
-// ComputeAdvance is a pure function extracted for testability.
-func ComputeAdvance(totalPaise, effectivePercent int) (advance, cod int) {
-	if effectivePercent <= 0 {
-		return 0, totalPaise
-	}
-	if effectivePercent >= 100 {
-		return totalPaise, 0
-	}
-	advance = (totalPaise*effectivePercent + 99) / 100 // ceil
-	cod = totalPaise - advance
-	return
-}
-
-func TestComputeAdvance(t *testing.T) {
+func TestCalculateShippingCost(t *testing.T) {
 	tests := []struct {
-		name    string
-		total   int
-		percent int
-		advance int
-		cod     int
+		name             string
+		merchandiseValue int
+		want             int
 	}{
-		{"20% of 10000", 10000, 20, 2000, 8000},
-		{"20% of 9999 (ceiling)", 9999, 20, 2000, 7999},
-		{"20% of 1 paise", 1, 20, 1, 0},
-		{"0% means all COD", 10000, 0, 0, 10000},
-		{"100% means full prepaid", 10000, 100, 10000, 0},
-		{"50% of 101 (ceiling)", 101, 50, 51, 50},
-		{"20% of 0 total", 0, 20, 0, 0},
-		{"small amount 5 paise at 20%", 5, 20, 1, 4},
+		{"zero-value merchandise still pays flat shipping", 0, 8900},
+		{"below threshold", 50000, 8900},
+		{"exactly 999 rupees", 99900, 8900},
+		{"just above threshold rounds to nearest paise", 99901, 9990},
+		{"1000 rupees", 100000, 10000},
+		{"1299 rupees", 129900, 12990},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			adv, cod := ComputeAdvance(tt.total, tt.percent)
-			if adv != tt.advance {
-				t.Errorf("advance: got %d, want %d", adv, tt.advance)
+			if got := calculateShippingCost(tt.merchandiseValue); got != tt.want {
+				t.Fatalf("shipping = %d, want %d", got, tt.want)
 			}
-			if cod != tt.cod {
-				t.Errorf("cod: got %d, want %d", cod, tt.cod)
+		})
+	}
+}
+
+func TestCalculatePartialPayment(t *testing.T) {
+	tests := []struct {
+		name                     string
+		total, shipping, percent int
+		advance, cod             int
+	}{
+		{"shipping exceeds percentage advance", 18900, 8900, 20, 8900, 10000},
+		{"percentage exceeds shipping", 121000, 11000, 20, 24200, 96800},
+		{"percentage rounds up to whole rupee", 9999, 0, 20, 2000, 7999},
+		{"shipping cannot exceed total", 5000, 8900, 20, 5000, 0},
+		{"100 percent means full prepaid", 10000, 8900, 100, 10000, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			advance, cod := calculatePartialPayment(tt.total, tt.shipping, tt.percent)
+			if advance != tt.advance || cod != tt.cod {
+				t.Fatalf("advance/cod = %d/%d, want %d/%d", advance, cod, tt.advance, tt.cod)
 			}
-			// Invariant: advance + cod == total
-			if adv+cod != tt.total {
-				t.Errorf("advance+cod=%d, want total=%d", adv+cod, tt.total)
+			if advance+cod != tt.total {
+				t.Fatalf("advance + COD = %d, want total %d", advance+cod, tt.total)
+			}
+			if advance < tt.shipping && advance < tt.total {
+				t.Fatalf("advance %d is below shipping %d", advance, tt.shipping)
 			}
 		})
 	}
