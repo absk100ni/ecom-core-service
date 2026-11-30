@@ -152,26 +152,56 @@ func (h *Handler) UpdateAddress(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid data"})
 		return
 	}
-	if phone, ok := updates["phone"].(string); ok && !addressPhone.MatchString(phone) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Phone must be exactly 10 digits"})
-		return
-	}
-	if pincode, ok := updates["pincode"].(string); ok && !addressPincode.MatchString(pincode) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Pincode must be a valid 6-digit Indian pincode"})
-		return
-	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	set := bson.M{"updated_at": time.Now()}
-	fields := []string{"name", "label", "line1", "line2", "city", "state", "pincode", "country", "phone"}
-	for _, f := range fields {
-		if v, ok := updates[f]; ok {
-			set["addresses.$."+f] = v
+	// Validate the merged address, not individual fields in isolation. A partial
+	// update such as {"line1":""} must not corrupt an otherwise valid saved
+	// address and break checkout later.
+	var user models.User
+	if err := h.db.Collection("users").FindOne(ctx, bson.M{"_id": userID, "addresses.id": addressID}).Decode(&user); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Address not found"})
+		return
+	}
+	var merged *models.Address
+	for index := range user.Addresses {
+		if user.Addresses[index].ID == addressID {
+			copy := user.Addresses[index]
+			merged = &copy
+			break
 		}
 	}
+	if merged == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Address not found"})
+		return
+	}
+	assign := func(key string, target *string) {
+		if value, ok := updates[key].(string); ok {
+			*target = value
+		}
+	}
+	assign("name", &merged.Name)
+	assign("label", &merged.Label)
+	assign("line1", &merged.Line1)
+	assign("line2", &merged.Line2)
+	assign("city", &merged.City)
+	assign("state", &merged.State)
+	assign("pincode", &merged.Pincode)
+	assign("country", &merged.Country)
+	assign("phone", &merged.Phone)
+	if !validateAddress(*merged) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Complete address, 10-digit phone, and valid 6-digit pincode are required"})
+		return
+	}
 
+	set := bson.M{"updated_at": time.Now()}
+	fields := []string{"name", "label", "line1", "line2", "city", "state", "pincode", "country", "phone"}
+	for _, field := range fields {
+		if value, ok := updates[field].(string); ok {
+			set["addresses.$."+field] = value
+		}
+	}
 	result, err := h.db.Collection("users").UpdateOne(ctx, bson.M{"_id": userID, "addresses.id": addressID}, bson.M{"$set": set})
 	if err != nil || result.MatchedCount == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Address not found"})
@@ -187,8 +217,35 @@ func (h *Handler) DeleteAddress(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	h.db.Collection("users").UpdateOne(ctx, bson.M{"_id": userID},
-		bson.M{"$pull": bson.M{"addresses": bson.M{"id": addressID}}, "$set": bson.M{"updated_at": time.Now()}})
+	var user models.User
+	if err := h.db.Collection("users").FindOne(ctx, bson.M{"_id": userID, "addresses.id": addressID}).Decode(&user); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Address not found"})
+		return
+	}
+	wasDefault := false
+	remainingFirstID := ""
+	for _, address := range user.Addresses {
+		if address.ID == addressID {
+			wasDefault = address.IsDefault
+		} else if remainingFirstID == "" {
+			remainingFirstID = address.ID
+		}
+	}
+	result, err := h.db.Collection("users").UpdateOne(ctx,
+		bson.M{"_id": userID, "addresses.id": addressID},
+		bson.M{"$pull": bson.M{"addresses": bson.M{"id": addressID}}, "$set": bson.M{"updated_at": time.Now()}},
+	)
+	if err != nil || result.MatchedCount == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Address not found"})
+		return
+	}
+	// Keep a usable default after deleting the default address.
+	if wasDefault && remainingFirstID != "" {
+		_, _ = h.db.Collection("users").UpdateOne(ctx,
+			bson.M{"_id": userID, "addresses.id": remainingFirstID},
+			bson.M{"$set": bson.M{"addresses.$.is_default": true, "updated_at": time.Now()}},
+		)
+	}
 	c.JSON(http.StatusOK, gin.H{"message": "Address deleted"})
 }
 
@@ -199,11 +256,24 @@ func (h *Handler) SetDefaultAddress(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// Unset all defaults first
-	h.db.Collection("users").UpdateOne(ctx, bson.M{"_id": userID},
-		bson.M{"$set": bson.M{"addresses.$[].is_default": false}})
-	// Set this one as default
-	h.db.Collection("users").UpdateOne(ctx, bson.M{"_id": userID, "addresses.id": addressID},
-		bson.M{"$set": bson.M{"addresses.$.is_default": true, "updated_at": time.Now()}})
+	// One atomic update: the requested address must exist, and every entry gets
+	// exactly the correct default bit. The previous two-update sequence could
+	// clear the real default and still return 200 for a nonexistent id.
+	result, err := h.db.Collection("users").UpdateOne(ctx,
+		bson.M{"_id": userID, "addresses.id": addressID},
+		mongo.Pipeline{bson.D{{Key: "$set", Value: bson.M{
+			"addresses": bson.M{"$map": bson.M{
+				"input": "$addresses", "as": "address",
+				"in": bson.M{"$mergeObjects": bson.A{"$$address", bson.M{
+					"is_default": bson.M{"$eq": bson.A{"$$address.id", addressID}},
+				}}},
+			}},
+			"updated_at": time.Now(),
+		}}}},
+	)
+	if err != nil || result.MatchedCount == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Address not found"})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"message": "Default address set"})
 }

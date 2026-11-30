@@ -141,7 +141,7 @@ Admin credentials are **not** Vite variables; they live in Railway (`ADMIN_EMAIL
 | Shipmozo → Warehouse | Pickup warehouse registered; its id is `SHIPMOZO_WAREHOUSE_ID` | [ ] |
 | Google Cloud → OAuth client | Authorized JavaScript origins: `https://lucubraelec.in` and `https://www.lucubraelec.in` | [ ] |
 | Cloudflare Turnstile → widget | Hostnames: `lucubraelec.in`, `www.lucubraelec.in` | [ ] |
-| MongoDB Atlas → Network Access | Allow Railway's egress (or `0.0.0.0/0` with a strong DB password) | [ ] |
+| MongoDB Atlas → Network Access | Allow only Railway's documented egress IP/CIDR (or use private networking/peering). Never allow `0.0.0.0/0`; the database must not be internet-exposed even with a strong password. | [ ] |
 | Vercel → both projects → Domains | `lucubraelec.in` + `www` on storefront, `admin.lucubraelec.in` on admin; DNS records applied | [ ] |
 | Railway → backend → Settings → Domains | Custom API domain (optional) or note the generated host used in `VITE_API_URL` | [ ] |
 
