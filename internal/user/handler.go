@@ -9,6 +9,7 @@ import (
 	"ecom-core-service/internal/models"
 	"ecom-core-service/pkg/errcodes"
 	"ecom-core-service/pkg/logger"
+	"ecom-core-service/pkg/utils"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -23,7 +24,8 @@ var addressPincode = regexp.MustCompile(`^[1-9]\d{5}$`)
 
 func validateAddress(addr models.Address) bool {
 	return addr.Name != "" && addr.Line1 != "" && addr.City != "" && addr.State != "" &&
-		addressPhone.MatchString(addr.Phone) && addressPincode.MatchString(addr.Pincode)
+		addressPhone.MatchString(addr.Phone) && addressPincode.MatchString(addr.Pincode) &&
+		(addr.Email == "" || utils.IsValidEmail(addr.Email))
 }
 
 type Handler struct{ db *mongo.Database }
@@ -190,13 +192,14 @@ func (h *Handler) UpdateAddress(c *gin.Context) {
 	assign("pincode", &merged.Pincode)
 	assign("country", &merged.Country)
 	assign("phone", &merged.Phone)
+	assign("email", &merged.Email)
 	if !validateAddress(*merged) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Complete address, 10-digit phone, and valid 6-digit pincode are required"})
 		return
 	}
 
 	set := bson.M{"updated_at": time.Now()}
-	fields := []string{"name", "label", "line1", "line2", "city", "state", "pincode", "country", "phone"}
+	fields := []string{"name", "label", "line1", "line2", "city", "state", "pincode", "country", "phone", "email"}
 	for _, field := range fields {
 		if value, ok := updates[field].(string); ok {
 			set["addresses.$."+field] = value

@@ -198,6 +198,7 @@ type Address struct {
 	Pincode   string `json:"pincode" bson:"pincode"`
 	Country   string `json:"country,omitempty" bson:"country,omitempty"`
 	Phone     string `json:"phone" bson:"phone"`
+	Email     string `json:"email,omitempty" bson:"email,omitempty"`
 	IsDefault bool   `json:"is_default,omitempty" bson:"is_default,omitempty"`
 }
 

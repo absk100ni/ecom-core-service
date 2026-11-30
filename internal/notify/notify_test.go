@@ -36,6 +36,16 @@ func TestRefundMock(t *testing.T) {
 	n.sendRefundEmail(order, user, 75000)
 }
 
+func TestCustomerEmailFallback(t *testing.T) {
+	order := &models.Order{ShippingAddress: models.Address{Email: "guest@example.com"}}
+	if got := customerEmail(order, &models.User{}); got != "guest@example.com" {
+		t.Fatalf("guest checkout email = %q, want guest@example.com", got)
+	}
+	if got := customerEmail(order, &models.User{Email: "account@example.com"}); got != "account@example.com" {
+		t.Fatalf("signed-in email = %q, want account@example.com", got)
+	}
+}
+
 func TestContactNotifyNoEmail(t *testing.T) {
 	cfg := &config.Config{SMTPHost: "", ContactNotifyEmail: ""}
 	n := New(cfg)

@@ -112,12 +112,17 @@ func TestUpdateAddressValidatesMergedAddress(t *testing.T) {
 		t.Fatalf("invalid update corrupted address: %+v", user.Addresses[0])
 	}
 
-	valid := request(t, handler, http.MethodPut, "/user/addresses/home", map[string]interface{}{"line2": "Near market", "phone": "7777777777"})
+	invalidEmail := request(t, handler, http.MethodPut, "/user/addresses/home", map[string]interface{}{"email": "not-an-email"})
+	if invalidEmail.Code != http.StatusBadRequest {
+		t.Fatalf("invalid email returned %d, want 400", invalidEmail.Code)
+	}
+
+	valid := request(t, handler, http.MethodPut, "/user/addresses/home", map[string]interface{}{"line2": "Near market", "phone": "7777777777", "email": "customer@example.com"})
 	if valid.Code != http.StatusOK {
 		t.Fatalf("valid partial update returned %d: %s", valid.Code, valid.Body.String())
 	}
 	user = readUser(t, db)
-	if user.Addresses[0].Line2 != "Near market" || user.Addresses[0].Phone != "7777777777" {
+	if user.Addresses[0].Line2 != "Near market" || user.Addresses[0].Phone != "7777777777" || user.Addresses[0].Email != "customer@example.com" {
 		t.Fatalf("valid fields were not updated: %+v", user.Addresses[0])
 	}
 }

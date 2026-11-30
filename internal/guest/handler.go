@@ -23,6 +23,7 @@ import (
 	returnsPkg "ecom-core-service/internal/returns"
 	"ecom-core-service/pkg/errcodes"
 	"ecom-core-service/pkg/logger"
+	"ecom-core-service/pkg/utils"
 
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
@@ -145,6 +146,10 @@ func (h *Handler) CreateOrder(c *gin.Context) {
 	}
 	if !pincodeRegex.MatchString(addr.Pincode) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Pincode must be exactly 6 digits", "code": errcodes.EOrdAddressInvalid.Code})
+		return
+	}
+	if addr.Email != "" && !utils.IsValidEmail(addr.Email) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Enter a valid email address", "code": errcodes.EOrdAddressInvalid.Code})
 		return
 	}
 
