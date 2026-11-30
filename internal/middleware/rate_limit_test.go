@@ -51,6 +51,13 @@ func TestLocalFallbackKeepsRoutesIndependent(t *testing.T) {
 	if response.Code != http.StatusTooManyRequests {
 		t.Fatalf("second request to same route returned %d, want 429", response.Code)
 	}
+	if response.Header().Get("Retry-After") != "60" {
+		t.Fatalf("Retry-After = %q, want 60", response.Header().Get("Retry-After"))
+	}
+	body := response.Body.String()
+	if strings.Contains(strings.ToLower(body), "rate limit") || !strings.Contains(body, "retry_after_seconds") {
+		t.Fatalf("rate-limit response is not customer-friendly: %s", body)
+	}
 }
 
 func TestCriticalRouteBypassesGlobalLimiter(t *testing.T) {
