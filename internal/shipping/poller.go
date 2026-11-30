@@ -2,7 +2,6 @@ package shipping
 
 import (
 	"context"
-	"fmt"
 	"math/rand"
 	"strings"
 	"sync"
@@ -17,9 +16,11 @@ import (
 )
 
 const (
-	trackingWakeInterval = 5 * time.Minute
-	trackingBatchSize    = 25
-	trackingConcurrency  = 3
+	trackingWakeInterval      = 1 * time.Minute
+	assignmentSyncInterval    = 2 * time.Minute
+	customerRefreshStaleAfter = 2 * time.Minute
+	trackingBatchSize         = 25
+	trackingConcurrency       = 3
 )
 
 func (h *Handler) StartTrackingPoller(ctx context.Context) {
@@ -185,7 +186,7 @@ func (h *Handler) syncPushedOrder(parent context.Context, order *models.Order) {
 			status = "awaiting_courier"
 		}
 		_, _ = h.db.Collection("orders").UpdateOne(parent, bson.M{"_id": order.ID}, bson.M{
-			"$set":   bson.M{"shipmozo_push_status": status, "shipmozo_sync_at": now.Add(10 * time.Minute), "shipmozo_sync_failures": 0, "updated_at": now},
+			"$set":   bson.M{"shipmozo_push_status": status, "shipmozo_sync_at": now.Add(assignmentSyncInterval), "shipmozo_sync_failures": 0, "updated_at": now},
 			"$unset": bson.M{"shipmozo_sync_lease_until": ""},
 		})
 		return
@@ -271,7 +272,11 @@ func (h *Handler) pollTrackingBatch(parent context.Context) {
 
 func (h *Handler) acquireTrackingLease(ctx context.Context) bool {
 	now := time.Now()
-	owner := fmt.Sprintf("%d", now.UnixNano())
+	owner := h.trackingPollerOwner
+	if owner == "" {
+		owner = uuid.NewString()
+		h.trackingPollerOwner = owner
+	}
 	result := h.db.Collection("ops_leases").FindOneAndUpdate(ctx, bson.M{"_id": "shipmozo-tracking-poller", "$or": []bson.M{{"expires_at": bson.M{"$lt": now}}, {"owner": owner}}}, bson.M{"$set": bson.M{"owner": owner, "expires_at": now.Add(4 * time.Minute), "updated_at": now}}, options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After))
 	return result.Err() == nil
 }
@@ -385,6 +390,8 @@ func normalizeProviderStatus(raw string) (string, bool) {
 func trackingInterval(status string) time.Duration {
 	switch status {
 	case "out_for_delivery":
+		return 10 * time.Minute
+	case "booked":
 		return 10 * time.Minute
 	case "in_transit", "picked_up":
 		return 30 * time.Minute

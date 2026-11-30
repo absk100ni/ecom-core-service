@@ -4,8 +4,16 @@ import (
 	"testing"
 	"time"
 
+	"ecom-core-service/internal/config"
 	"ecom-core-service/internal/models"
 )
+
+func TestNewHandlerInitializesTrackingPollerOwner(t *testing.T) {
+	handler := NewHandler(nil, &config.Config{}, nil)
+	if handler.trackingPollerOwner == "" {
+		t.Fatal("tracking poller owner must be initialized once per handler")
+	}
+}
 
 func TestNormalizeProviderStatus(t *testing.T) {
 	tests := []struct {
@@ -29,8 +37,11 @@ func TestNormalizeProviderStatus(t *testing.T) {
 }
 
 func TestAdaptiveTrackingIntervals(t *testing.T) {
-	if trackingInterval("booked") != 60*time.Minute {
-		t.Fatal("booked should poll hourly")
+	if trackingWakeInterval != time.Minute || assignmentSyncInterval != 2*time.Minute || customerRefreshStaleAfter != 2*time.Minute {
+		t.Fatal("customer-visible tracking cadence changed unexpectedly")
+	}
+	if trackingInterval("booked") != 10*time.Minute {
+		t.Fatal("booked shipments should poll every 10 minutes while awaiting pickup")
 	}
 	if trackingInterval("in_transit") != 30*time.Minute {
 		t.Fatal("in transit should poll every 30 minutes")
