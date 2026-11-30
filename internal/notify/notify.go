@@ -189,8 +189,15 @@ func (n *Notifier) sendEmail(to, subject, htmlBody string) {
 	log.Info("sendEmail", "Email sent", "subject", subject)
 }
 
+func customerEmail(order *models.Order, user *models.User) string {
+	if user != nil && user.Email != "" {
+		return user.Email
+	}
+	return order.ShippingAddress.Email
+}
+
 func (n *Notifier) sendOrderConfirmedEmail(order *models.Order, user *models.User) {
-	email := user.Email
+	email := customerEmail(order, user)
 	if email == "" {
 		log.Debug("sendOrderConfirmedEmail", "No email for user, skipping", "user_id", user.ID)
 		return
@@ -225,7 +232,7 @@ func (n *Notifier) sendOrderConfirmedEmail(order *models.Order, user *models.Use
 }
 
 func (n *Notifier) sendOrderShippedEmail(order *models.Order, user *models.User, awb, courier, trackingURL string) {
-	email := user.Email
+	email := customerEmail(order, user)
 	if email == "" {
 		return
 	}
@@ -241,7 +248,7 @@ func (n *Notifier) sendOrderShippedEmail(order *models.Order, user *models.User,
 }
 
 func (n *Notifier) sendRefundEmail(order *models.Order, user *models.User, amountPaise int) {
-	email := user.Email
+	email := customerEmail(order, user)
 	if email == "" {
 		return
 	}

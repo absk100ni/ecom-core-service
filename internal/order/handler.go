@@ -152,6 +152,10 @@ func (h *Handler) Create(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Phone must be 10 digits and pincode must be a valid 6-digit Indian pincode", "code": errcodes.EOrdAddressInvalid.Code})
 		return
 	}
+	if req.ShippingAddress.Email != "" && !utils.IsValidEmail(req.ShippingAddress.Email) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Enter a valid email address", "code": errcodes.EOrdAddressInvalid.Code})
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

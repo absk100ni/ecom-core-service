@@ -9,6 +9,7 @@ import (
 	"ecom-core-service/internal/models"
 	"ecom-core-service/pkg/errcodes"
 	"ecom-core-service/pkg/logger"
+	"ecom-core-service/pkg/utils"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -23,7 +24,8 @@ var addressPincode = regexp.MustCompile(`^[1-9]\d{5}$`)
 
 func validateAddress(addr models.Address) bool {
 	return addr.Name != "" && addr.Line1 != "" && addr.City != "" && addr.State != "" &&
-		addressPhone.MatchString(addr.Phone) && addressPincode.MatchString(addr.Pincode)
+		addressPhone.MatchString(addr.Phone) && addressPincode.MatchString(addr.Pincode) &&
+		(addr.Email == "" || utils.IsValidEmail(addr.Email))
 }
 
 type Handler struct{ db *mongo.Database }
@@ -93,6 +95,22 @@ func (h *Handler) ListAddresses(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"addresses": user.Addresses, "total": len(user.Addresses)})
 }
 
+func setDefaultAddress(ctx context.Context, db *mongo.Database, userID, addressID string) (bool, error) {
+	result, err := db.Collection("users").UpdateOne(ctx,
+		bson.M{"_id": userID, "addresses.id": addressID},
+		mongo.Pipeline{bson.D{{Key: "$set", Value: bson.M{
+			"addresses": bson.M{"$map": bson.M{
+				"input": "$addresses", "as": "address",
+				"in": bson.M{"$mergeObjects": bson.A{"$$address", bson.M{
+					"is_default": bson.M{"$eq": bson.A{"$$address.id", addressID}},
+				}}},
+			}},
+			"updated_at": time.Now(),
+		}}}},
+	)
+	return err == nil && result.MatchedCount == 1, err
+}
+
 // AddAddress — POST /user/addresses
 func (h *Handler) AddAddress(c *gin.Context) {
 	userID := c.GetString("user_id")
@@ -118,27 +136,41 @@ func (h *Handler) AddAddress(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// If is_default or first address, clear other defaults
+	// Read once for a friendly limit error and to decide whether the first address
+	// becomes the default. The subsequent push includes an atomic array-length
+	// guard, so concurrent requests cannot exceed three addresses.
 	var user models.User
 	if err := h.db.Collection("users").FindOne(ctx, bson.M{"_id": userID}).Decode(&user); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})
 		return
 	}
-	if len(user.Addresses) >= 20 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "A maximum of 20 saved addresses is allowed"})
+	if len(user.Addresses) >= 3 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "A maximum of 3 saved addresses is allowed"})
 		return
 	}
-	if len(user.Addresses) == 0 {
+	makeDefault := addr.IsDefault || len(user.Addresses) == 0
+	addr.IsDefault = false
+	result, err := h.db.Collection("users").UpdateOne(ctx,
+		bson.M{"_id": userID, "addresses.2": bson.M{"$exists": false}},
+		bson.M{"$push": bson.M{"addresses": addr}, "$set": bson.M{"updated_at": time.Now()}},
+	)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Address could not be saved"})
+		return
+	}
+	if result.MatchedCount == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "A maximum of 3 saved addresses is allowed"})
+		return
+	}
+	if makeDefault {
+		ok, defaultErr := setDefaultAddress(ctx, h.db, userID, addr.ID)
+		if defaultErr != nil || !ok {
+			_, _ = h.db.Collection("users").UpdateOne(ctx, bson.M{"_id": userID}, bson.M{"$pull": bson.M{"addresses": bson.M{"id": addr.ID}}})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Address default could not be saved"})
+			return
+		}
 		addr.IsDefault = true
 	}
-
-	if addr.IsDefault {
-		h.db.Collection("users").UpdateOne(ctx, bson.M{"_id": userID},
-			bson.M{"$set": bson.M{"addresses.$[].is_default": false}})
-	}
-
-	h.db.Collection("users").UpdateOne(ctx, bson.M{"_id": userID},
-		bson.M{"$push": bson.M{"addresses": addr}, "$set": bson.M{"updated_at": time.Now()}})
 
 	c.JSON(http.StatusCreated, gin.H{"message": "Address added", "address": addr})
 }
@@ -190,13 +222,14 @@ func (h *Handler) UpdateAddress(c *gin.Context) {
 	assign("pincode", &merged.Pincode)
 	assign("country", &merged.Country)
 	assign("phone", &merged.Phone)
+	assign("email", &merged.Email)
 	if !validateAddress(*merged) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Complete address, 10-digit phone, and valid 6-digit pincode are required"})
 		return
 	}
 
 	set := bson.M{"updated_at": time.Now()}
-	fields := []string{"name", "label", "line1", "line2", "city", "state", "pincode", "country", "phone"}
+	fields := []string{"name", "label", "line1", "line2", "city", "state", "pincode", "country", "phone", "email"}
 	for _, field := range fields {
 		if value, ok := updates[field].(string); ok {
 			set["addresses.$."+field] = value
@@ -257,21 +290,9 @@ func (h *Handler) SetDefaultAddress(c *gin.Context) {
 	defer cancel()
 
 	// One atomic update: the requested address must exist, and every entry gets
-	// exactly the correct default bit. The previous two-update sequence could
-	// clear the real default and still return 200 for a nonexistent id.
-	result, err := h.db.Collection("users").UpdateOne(ctx,
-		bson.M{"_id": userID, "addresses.id": addressID},
-		mongo.Pipeline{bson.D{{Key: "$set", Value: bson.M{
-			"addresses": bson.M{"$map": bson.M{
-				"input": "$addresses", "as": "address",
-				"in": bson.M{"$mergeObjects": bson.A{"$$address", bson.M{
-					"is_default": bson.M{"$eq": bson.A{"$$address.id", addressID}},
-				}}},
-			}},
-			"updated_at": time.Now(),
-		}}}},
-	)
-	if err != nil || result.MatchedCount == 0 {
+	// exactly the correct default bit.
+	ok, err := setDefaultAddress(ctx, h.db, userID, addressID)
+	if err != nil || !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Address not found"})
 		return
 	}

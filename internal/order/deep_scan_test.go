@@ -224,3 +224,49 @@ func TestDeadOrderWithLateCaptureIsRefundEligible(t *testing.T) {
 		t.Fatalf("abandoned order with captured payment must be refundable: %#v", body)
 	}
 }
+
+func TestAuthenticatedOrderRejectsInvalidOptionalEmail(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler := &Handler{}
+	router := gin.New()
+	router.POST("/orders", func(c *gin.Context) { c.Set("user_id", "user-1"); handler.Create(c) })
+	body, _ := json.Marshal(map[string]interface{}{
+		"shipping_address": map[string]interface{}{
+			"name": "Customer", "email": "invalid", "line1": "1 Test Road", "city": "Faridabad", "state": "Haryana", "pincode": "121003", "phone": "9999999999",
+		},
+		"payment_plan": "full",
+	})
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/orders", bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Idempotency-Key", "auth-email-test-123456")
+	router.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("invalid email returned %d, want 400: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestPlaceOrderPreservesCheckoutEmail(t *testing.T) {
+	db := concurrencyDB(t)
+	ctx := context.Background()
+	product := models.Product{ID: "email-product", Name: "Switch", Category: "test", Price: 5000, Stock: 2, SKU: "EMAIL-1", IsActive: true, Variants: []models.Variant{}, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	if _, err := db.Collection("products").InsertOne(ctx, product); err != nil {
+		t.Fatal(err)
+	}
+	handler := &Handler{db: db, cfg: &config.Config{PartialPaymentEnabled: false}}
+	address := models.Address{Name: "Customer", Email: "customer@example.com", Line1: "1 Email Road", City: "Faridabad", State: "Haryana", Pincode: "121003", Phone: "9999999999"}
+	created, stock, err := handler.PlaceOrder(ctx, "user-email", []models.CartItem{{ProductID: product.ID, Name: product.Name, Price: product.Price, Quantity: 1}}, address, "", "", "full", false, "email-order-key-123456")
+	if err != nil || stock != nil {
+		t.Fatalf("place order failed: err=%v stock=%v", err, stock)
+	}
+	if created.ShippingAddress.Email != address.Email {
+		t.Fatalf("order email = %q, want %q", created.ShippingAddress.Email, address.Email)
+	}
+	var stored models.Order
+	if err := db.Collection("orders").FindOne(ctx, bson.M{"_id": created.ID}).Decode(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.ShippingAddress.Email != address.Email {
+		t.Fatalf("stored order email = %q, want %q", stored.ShippingAddress.Email, address.Email)
+	}
+}

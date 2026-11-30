@@ -1,7 +1,13 @@
 package guest
 
 import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+
+	"github.com/gin-gonic/gin"
 )
 
 // ==================== Guest Token Tests ====================
@@ -127,5 +133,30 @@ func TestPincodeRegex(t *testing.T) {
 				t.Errorf("pincodeRegex(%q) = %v, want %v", tt.pincode, got, tt.valid)
 			}
 		})
+	}
+}
+
+func TestGuestOrderRejectsInvalidOptionalEmail(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler := &Handler{}
+	router := gin.New()
+	router.POST("/guest/orders", handler.CreateOrder)
+	body, _ := json.Marshal(map[string]interface{}{
+		"items": []map[string]interface{}{{"product_id": "p1", "quantity": 1}},
+		"shipping_address": map[string]interface{}{
+			"name": "Guest", "email": "not-an-email", "line1": "1 Test Road", "city": "Faridabad", "state": "Haryana", "pincode": "121003", "phone": "9999999999",
+		},
+		"payment_plan": "full", "turnstile_token": "test",
+	})
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/guest/orders", bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Idempotency-Key", "guest-email-test-123456")
+	router.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("invalid email returned %d, want 400: %s", recorder.Code, recorder.Body.String())
+	}
+	if !bytes.Contains(recorder.Body.Bytes(), []byte("valid email")) {
+		t.Fatalf("unexpected response: %s", recorder.Body.String())
 	}
 }
