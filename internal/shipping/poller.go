@@ -27,6 +27,7 @@ func (h *Handler) StartTrackingPoller(ctx context.Context) {
 		return
 	}
 	go func() {
+		h.backfillTrackingURLs(ctx)
 		h.syncPushedOrders(ctx)
 		h.pollTrackingBatch(ctx)
 		ticker := time.NewTicker(trackingWakeInterval)
@@ -36,12 +37,62 @@ func (h *Handler) StartTrackingPoller(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				h.backfillTrackingURLs(ctx)
 				h.syncPushedOrders(ctx)
 				h.pollTrackingBatch(ctx)
 			}
 		}
 	}()
 	log.Info("TRACK_POLLER", "Started", "wake_minutes", int(trackingWakeInterval.Minutes()), "batch_size", trackingBatchSize, "concurrency", trackingConcurrency)
+}
+
+// backfillTrackingURLs upgrades shipments imported before public Shipmozo links
+// were persisted. It also checks that the denormalized order AWB still agrees
+// with the canonical shipment AWB before exposing the link.
+func (h *Handler) backfillTrackingURLs(parent context.Context) {
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	defer cancel()
+
+	filter := bson.M{
+		"provider": "shipmozo",
+		"awb":      bson.M{"$type": "string", "$ne": ""},
+		"$or":      []bson.M{{"tracking_url": ""}, {"tracking_url": bson.M{"$exists": false}}},
+	}
+	cursor, err := h.db.Collection("shipments").Find(ctx, filter, options.Find().SetLimit(trackingBatchSize))
+	if err != nil {
+		log.Warn("TRACK_URL_BACKFILL", "Failed to query shipments", "err", err)
+		return
+	}
+	var shipments []models.Shipment
+	if err := cursor.All(ctx, &shipments); err != nil {
+		cursor.Close(ctx)
+		return
+	}
+	cursor.Close(ctx)
+
+	for _, shipment := range shipments {
+		trackingURL := shipmozoPublicTrackingURL(h.cfg.ShipmozoPublicKey, shipment.AWB)
+		if trackingURL == "" {
+			continue
+		}
+
+		var order models.Order
+		if err := h.db.Collection("orders").FindOne(ctx, bson.M{"_id": shipment.OrderID}).Decode(&order); err != nil {
+			continue
+		}
+		if order.TrackingID != "" && strings.TrimSpace(order.TrackingID) != strings.TrimSpace(shipment.AWB) {
+			_, _ = h.db.Collection("orders").UpdateOne(ctx, bson.M{"_id": order.ID}, bson.M{"$set": bson.M{
+				"shipment_reconciliation_required": true,
+				"shipment_reconciliation_error":    "Order AWB does not match the canonical shipment AWB",
+				"updated_at":                       time.Now(),
+			}})
+			continue
+		}
+
+		now := time.Now()
+		_, _ = h.db.Collection("shipments").UpdateOne(ctx, bson.M{"_id": shipment.ID, "$or": filter["$or"]}, bson.M{"$set": bson.M{"tracking_url": trackingURL, "updated_at": now}})
+		_, _ = h.db.Collection("orders").UpdateOne(ctx, bson.M{"_id": order.ID}, bson.M{"$set": bson.M{"tracking_id": shipment.AWB, "tracking_url": trackingURL, "updated_at": now}})
+	}
 }
 
 func (h *Handler) syncPushedOrders(parent context.Context) {
