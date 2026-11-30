@@ -39,6 +39,7 @@ func request(t *testing.T, handler *Handler, method, path string, body interface
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	withUser := func(c *gin.Context) { c.Set("user_id", "user-1"); c.Next() }
+	router.POST("/user/addresses", withUser, handler.AddAddress)
 	router.PUT("/user/addresses/:addressId", withUser, handler.UpdateAddress)
 	router.DELETE("/user/addresses/:addressId", withUser, handler.DeleteAddress)
 	router.PUT("/user/addresses/:addressId/default", withUser, handler.SetDefaultAddress)
@@ -147,5 +148,23 @@ func TestDeleteAddressRequiresExistingIDAndPromotesDefault(t *testing.T) {
 	user := readUser(t, db)
 	if len(user.Addresses) != 1 || user.Addresses[0].ID != "office" || !user.Addresses[0].IsDefault {
 		t.Fatalf("remaining address was not promoted: %+v", user.Addresses)
+	}
+}
+
+func TestAddAddressEnforcesMaximumThree(t *testing.T) {
+	db := userTestDB(t)
+	seedAddresses(t, db)
+	handler := NewHandler(db)
+	third := map[string]interface{}{"name": "Warehouse", "label": "Other", "line1": "3 Warehouse Road", "city": "Delhi", "state": "Delhi", "pincode": "110001", "phone": "6666666666"}
+	if response := request(t, handler, http.MethodPost, "/user/addresses", third); response.Code != http.StatusCreated {
+		t.Fatalf("third address returned %d: %s", response.Code, response.Body.String())
+	}
+	fourth := map[string]interface{}{"name": "Fourth", "line1": "4 Extra Road", "city": "Delhi", "state": "Delhi", "pincode": "110002", "phone": "5555555555"}
+	response := request(t, handler, http.MethodPost, "/user/addresses", fourth)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("fourth address returned %d, want 400", response.Code)
+	}
+	if len(readUser(t, db).Addresses) != 3 {
+		t.Fatalf("address limit was exceeded: %+v", readUser(t, db).Addresses)
 	}
 }
