@@ -2,7 +2,6 @@ package shipping
 
 import (
 	"context"
-	"fmt"
 	"math/rand"
 	"strings"
 	"sync"
@@ -17,9 +16,10 @@ import (
 )
 
 const (
-	trackingWakeInterval = 5 * time.Minute
-	trackingBatchSize    = 25
-	trackingConcurrency  = 3
+	trackingWakeInterval   = 5 * time.Minute
+	assignmentSyncInterval = 10 * time.Minute
+	trackingBatchSize      = 25
+	trackingConcurrency    = 3
 )
 
 func (h *Handler) StartTrackingPoller(ctx context.Context) {
@@ -27,6 +27,7 @@ func (h *Handler) StartTrackingPoller(ctx context.Context) {
 		return
 	}
 	go func() {
+		h.backfillTrackingURLs(ctx)
 		h.syncPushedOrders(ctx)
 		h.pollTrackingBatch(ctx)
 		ticker := time.NewTicker(trackingWakeInterval)
@@ -42,6 +43,55 @@ func (h *Handler) StartTrackingPoller(ctx context.Context) {
 		}
 	}()
 	log.Info("TRACK_POLLER", "Started", "wake_minutes", int(trackingWakeInterval.Minutes()), "batch_size", trackingBatchSize, "concurrency", trackingConcurrency)
+}
+
+// backfillTrackingURLs upgrades shipments imported before public Shipmozo links
+// were persisted. It also checks that the denormalized order AWB still agrees
+// with the canonical shipment AWB before exposing the link.
+func (h *Handler) backfillTrackingURLs(parent context.Context) {
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	defer cancel()
+
+	filter := bson.M{
+		"provider": "shipmozo",
+		"awb":      bson.M{"$type": "string", "$ne": ""},
+		"$or":      []bson.M{{"tracking_url": ""}, {"tracking_url": bson.M{"$exists": false}}},
+	}
+	cursor, err := h.db.Collection("shipments").Find(ctx, filter, options.Find().SetLimit(trackingBatchSize))
+	if err != nil {
+		log.Warn("TRACK_URL_BACKFILL", "Failed to query shipments", "err", err)
+		return
+	}
+	var shipments []models.Shipment
+	if err := cursor.All(ctx, &shipments); err != nil {
+		cursor.Close(ctx)
+		return
+	}
+	cursor.Close(ctx)
+
+	for _, shipment := range shipments {
+		trackingURL := shipmozoPublicTrackingURL(h.cfg.ShipmozoPublicKey, shipment.AWB)
+		if trackingURL == "" {
+			continue
+		}
+
+		var order models.Order
+		if err := h.db.Collection("orders").FindOne(ctx, bson.M{"_id": shipment.OrderID}).Decode(&order); err != nil {
+			continue
+		}
+		if order.TrackingID != "" && strings.TrimSpace(order.TrackingID) != strings.TrimSpace(shipment.AWB) {
+			_, _ = h.db.Collection("orders").UpdateOne(ctx, bson.M{"_id": order.ID}, bson.M{"$set": bson.M{
+				"shipment_reconciliation_required": true,
+				"shipment_reconciliation_error":    "Order AWB does not match the canonical shipment AWB",
+				"updated_at":                       time.Now(),
+			}})
+			continue
+		}
+
+		now := time.Now()
+		_, _ = h.db.Collection("shipments").UpdateOne(ctx, bson.M{"_id": shipment.ID, "$or": filter["$or"]}, bson.M{"$set": bson.M{"tracking_url": trackingURL, "updated_at": now}})
+		_, _ = h.db.Collection("orders").UpdateOne(ctx, bson.M{"_id": order.ID}, bson.M{"$set": bson.M{"tracking_id": shipment.AWB, "tracking_url": trackingURL, "updated_at": now}})
+	}
 }
 
 func (h *Handler) syncPushedOrders(parent context.Context) {
@@ -134,7 +184,7 @@ func (h *Handler) syncPushedOrder(parent context.Context, order *models.Order) {
 			status = "awaiting_courier"
 		}
 		_, _ = h.db.Collection("orders").UpdateOne(parent, bson.M{"_id": order.ID}, bson.M{
-			"$set":   bson.M{"shipmozo_push_status": status, "shipmozo_sync_at": now.Add(10 * time.Minute), "shipmozo_sync_failures": 0, "updated_at": now},
+			"$set":   bson.M{"shipmozo_push_status": status, "shipmozo_sync_at": now.Add(assignmentSyncInterval), "shipmozo_sync_failures": 0, "updated_at": now},
 			"$unset": bson.M{"shipmozo_sync_lease_until": ""},
 		})
 		return
@@ -144,9 +194,10 @@ func (h *Handler) syncPushedOrder(parent context.Context, order *models.Order) {
 	if status == "" {
 		status = "booked"
 	}
+	trackingURL := shipmozoPublicTrackingURL(h.cfg.ShipmozoPublicKey, detail.AWB)
 	shipment := models.Shipment{
 		ID: uuid.NewString(), OrderID: order.ID, Provider: "shipmozo", AWB: detail.AWB,
-		CourierName: detail.CourierName, Status: status, ProviderStatus: detail.Status,
+		CourierName: detail.CourierName, TrackingURL: trackingURL, Status: status, ProviderStatus: detail.Status,
 		NextTrackingPollAt: now, TrackingTerminal: terminal, CreatedAt: now, UpdatedAt: now,
 	}
 	_, insertErr := h.db.Collection("shipments").InsertOne(parent, shipment)
@@ -160,9 +211,23 @@ func (h *Handler) syncPushedOrder(parent context.Context, order *models.Order) {
 		if findErr := h.db.Collection("shipments").FindOne(parent, bson.M{"order_id": order.ID}).Decode(&shipment); findErr != nil {
 			return
 		}
+		// Never silently replace an already-recorded AWB. A mismatch can mean the
+		// courier was reassigned in Shipmozo and requires operator reconciliation.
+		if strings.TrimSpace(shipment.AWB) != strings.TrimSpace(detail.AWB) {
+			_, _ = h.db.Collection("orders").UpdateOne(parent, bson.M{"_id": order.ID}, bson.M{"$set": bson.M{
+				"shipment_reconciliation_required": true,
+				"shipment_reconciliation_error":    "Shipmozo AWB does not match the locally recorded shipment AWB",
+				"updated_at":                       now,
+			}})
+			return
+		}
+		if shipment.TrackingURL == "" {
+			shipment.TrackingURL = trackingURL
+			_, _ = h.db.Collection("shipments").UpdateOne(parent, bson.M{"_id": shipment.ID}, bson.M{"$set": bson.M{"tracking_url": trackingURL, "updated_at": now}})
+		}
 	}
 	_, _ = h.db.Collection("orders").UpdateOne(parent, bson.M{"_id": order.ID}, bson.M{
-		"$set":   bson.M{"shipment_id": shipment.ID, "tracking_id": shipment.AWB, "shipmozo_push_status": "courier_assigned", "updated_at": now},
+		"$set":   bson.M{"shipment_id": shipment.ID, "tracking_id": shipment.AWB, "tracking_url": shipment.TrackingURL, "shipmozo_push_status": "courier_assigned", "updated_at": now},
 		"$unset": bson.M{"shipmozo_sync_lease_until": "", "shipmozo_sync_at": ""},
 	})
 	h.updateOrderFromTracking(parent, order.ID, status, now)
@@ -205,7 +270,11 @@ func (h *Handler) pollTrackingBatch(parent context.Context) {
 
 func (h *Handler) acquireTrackingLease(ctx context.Context) bool {
 	now := time.Now()
-	owner := fmt.Sprintf("%d", now.UnixNano())
+	owner := h.trackingPollerOwner
+	if owner == "" {
+		owner = uuid.NewString()
+		h.trackingPollerOwner = owner
+	}
 	result := h.db.Collection("ops_leases").FindOneAndUpdate(ctx, bson.M{"_id": "shipmozo-tracking-poller", "$or": []bson.M{{"expires_at": bson.M{"$lt": now}}, {"owner": owner}}}, bson.M{"$set": bson.M{"owner": owner, "expires_at": now.Add(4 * time.Minute), "updated_at": now}}, options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After))
 	return result.Err() == nil
 }
@@ -319,13 +388,11 @@ func normalizeProviderStatus(raw string) (string, bool) {
 func trackingInterval(status string) time.Duration {
 	switch status {
 	case "out_for_delivery":
-		return 10 * time.Minute
-	case "in_transit", "picked_up":
 		return 30 * time.Minute
-	case "delivery_failed":
-		return 30 * time.Minute
-	case "rto_in_transit":
+	case "booked", "in_transit", "picked_up", "delivery_failed":
 		return 60 * time.Minute
+	case "rto_in_transit":
+		return 2 * time.Hour
 	default:
 		return 60 * time.Minute
 	}

@@ -260,7 +260,6 @@ func main() {
 			guestGroup.POST("/payment/create", middleware.RateLimitMiddleware(appCache, 5, 10*time.Minute), featureFlagService.RequireEnabled(featureflags.GuestCheckoutEnabled), featureFlagService.BlockDuringMaintenance, checkoutGuard, guestH.CreatePayment)
 			guestGroup.POST("/payment/verify", guestH.VerifyPayment)
 			guestGroup.POST("/orders/:id/abandon", guestH.Abandon)
-			guestGroup.POST("/orders/:id/cancel", middleware.RateLimitMiddleware(appCache, 5, 15*time.Minute), guestH.Cancel)
 			guestGroup.POST("/orders/:id/return", middleware.RateLimitMiddleware(appCache, 5, 15*time.Minute), guestH.CreateReturn)
 			guestGroup.GET("/orders/:id/invoice", middleware.RateLimitMiddleware(appCache, 10, 15*time.Minute), guestH.GetInvoice)
 			guestGroup.GET("/orders/:id/credit-notes", middleware.RateLimitMiddleware(appCache, 10, 15*time.Minute), guestH.GetCreditNotes)
@@ -282,7 +281,6 @@ func main() {
 		protected.POST("/orders", featureFlagService.BlockDuringMaintenance, checkoutGuard, orderH.Create)
 		protected.GET("/orders", orderH.List)
 		protected.GET("/orders/:id", orderH.Get)
-		protected.POST("/orders/:id/cancel", orderH.Cancel)
 		protected.POST("/orders/:id/abandon", orderH.Abandon)
 		protected.GET("/orders/:id/tracking", shippingH.Track)
 		protected.GET("/orders/:id/invoice", invoiceH.GetInvoice)
@@ -459,6 +457,7 @@ func ensureIndexes(db *mongo.Database) {
 		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "user_id", Value: 1}, {Key: "created_at", Value: -1}}}},
 		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "order_number", Value: 1}}, Options: options.Index().SetUnique(true)}},
 		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "status", Value: 1}}}},
+		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "status", Value: 1}, {Key: "shipmozo_sync_at", Value: 1}}, Options: options.Index().SetName("order_shipmozo_sync_due")}},
 		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "payment_status", Value: 1}}}},
 		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "created_at", Value: -1}}}},
 		{"payments", mongo.IndexModel{Keys: bson.D{{Key: "order_id", Value: 1}}}},

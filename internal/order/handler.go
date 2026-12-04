@@ -33,12 +33,38 @@ var nonDigits = regexp.MustCompile(`\D`)
 var checkoutPhone = regexp.MustCompile(`^\d{10}$`)
 var checkoutPincode = regexp.MustCompile(`^[1-9]\d{5}$`)
 
-// Shipping thresholds in paise — single source of truth server-side.
-// Must match storefront src/config/constants.ts (₹999 free-shipping, ₹49 charge).
+// Shipping rules in paise. The charge is based on merchandise value after
+// discounts: ₹89 through ₹999, then 10% above ₹999.
+// Must match storefront src/config/constants.ts.
 const (
-	freeShippingThreshold = 99900
-	shippingCharge        = 4900
+	flatShippingThreshold = 99900
+	flatShippingCharge    = 8900
+	shippingRatePercent   = 10
 )
+
+func calculateShippingCost(merchandiseValue int) int {
+	if merchandiseValue <= flatShippingThreshold {
+		return flatShippingCharge
+	}
+	// Round the percentage charge to the nearest paise.
+	return (merchandiseValue*shippingRatePercent + 50) / 100
+}
+
+func calculatePartialPayment(total, shippingCost, effectivePercent int) (advance, cod int) {
+	// Preserve the existing whole-rupee payment UX by rounding the percentage
+	// advance up, then enforce shipping as the minimum online payment.
+	advance = (total*effectivePercent + 99) / 100
+	if rem := advance % 100; rem != 0 {
+		advance += 100 - rem
+	}
+	if advance < shippingCost {
+		advance = shippingCost
+	}
+	if advance > total {
+		advance = total
+	}
+	return advance, total - advance
+}
 
 var (
 	ErrDeliveryUnavailable = errors.New("delivery is not available for this pincode")
@@ -394,17 +420,15 @@ func (h *Handler) buildOrder(ctx context.Context, userID string, cartItems []mod
 		}
 	}
 
-	// Shipping: free above ₹999, else ₹49 — must match storefront src/config/constants.ts
-	shippingCost := 0
-	if subtotal < freeShippingThreshold {
-		shippingCost = shippingCharge
+	merchandiseValue := subtotal - discount
+	if merchandiseValue < 0 {
+		merchandiseValue = 0
 	}
-	total := subtotal - discount + shippingCost
-	if total < 0 {
-		total = 0
-	}
+	shippingCost := calculateShippingCost(merchandiseValue)
+	total := merchandiseValue + shippingCost
 
-	// Compute advance/COD split
+	// Compute advance/COD split. Partial orders always collect at least the
+	// shipping charge online; full-prepaid orders collect the entire total.
 	advanceAmount := total
 	codAmount := 0
 	if paymentPlan == "partial" && h.cfg != nil && h.cfg.PartialPaymentEnabled {
@@ -418,17 +442,7 @@ func (h *Handler) buildOrder(ctx context.Context, userID string, cartItems []mod
 		if effectivePercent > 100 {
 			effectivePercent = 100
 		}
-		// Whole-rupee split: advance rounds UP to the nearest rupee (never a
-		// decimal like ₹89.40 in the payment modal), COD gets the remainder —
-		// the two always sum exactly to the total.
-		advanceAmount = (total*effectivePercent + 99) / 100 // ceil to paise
-		if rem := advanceAmount % 100; rem != 0 {
-			advanceAmount += 100 - rem // ceil to whole rupee
-		}
-		if advanceAmount > total {
-			advanceAmount = total
-		}
-		codAmount = total - advanceAmount
+		advanceAmount, codAmount = calculatePartialPayment(total, shippingCost, effectivePercent)
 	}
 
 	order = &models.Order{

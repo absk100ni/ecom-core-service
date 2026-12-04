@@ -23,15 +23,16 @@ var log = logger.New("SHIPPING", "LOGISTICS")
 var _ = errcodes.EShipCreateFailed
 
 type Handler struct {
-	db       *mongo.Database
-	cfg      *config.Config
-	cache    *cache.Cache
-	provider CourierProvider
-	notifier *notify.Notifier
+	db                  *mongo.Database
+	cfg                 *config.Config
+	cache               *cache.Cache
+	provider            CourierProvider
+	notifier            *notify.Notifier
+	trackingPollerOwner string
 }
 
 func NewHandler(db *mongo.Database, cfg *config.Config, c *cache.Cache) *Handler {
-	return &Handler{db: db, cfg: cfg, cache: c, provider: ProviderFromConfig(cfg)}
+	return &Handler{db: db, cfg: cfg, cache: c, provider: ProviderFromConfig(cfg), trackingPollerOwner: uuid.NewString()}
 }
 
 // WithNotifier injects the notification service (optional — nil means no notifications).
@@ -317,12 +318,6 @@ func (h *Handler) Track(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Shipment not found", "code": errcodes.EShipNotFound.Code})
 		return
 	}
-	// Customer refreshes never call Shipmozo synchronously. A stale snapshot is
-	// marked due for the leased poller, preventing browser-driven API stampedes.
-	if !shipment.TrackingTerminal && (shipment.LastTrackingPollAt == nil || time.Since(*shipment.LastTrackingPollAt) > 15*time.Minute) {
-		h.db.Collection("shipments").UpdateOne(ctx, bson.M{"_id": shipment.ID}, bson.M{"$set": bson.M{"next_tracking_poll_at": time.Now()}})
-	}
-
 	events := shipment.Events
 	if events == nil {
 		events = []models.TrackingEvent{}

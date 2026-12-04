@@ -4,7 +4,7 @@ import "testing"
 
 func TestSeededFlagDefaults(t *testing.T) {
 	if !seededFlags[FreeShippingBannerEnabled] {
-		t.Fatal("free shipping banner must default on to preserve current storefront behavior")
+		t.Fatal("shipping pricing banner must default on to preserve current storefront behavior")
 	}
 	for _, key := range []string{WebsiteMaintenance, PhoneLoginEnabled, GuestCheckoutEnabled} {
 		if seededFlags[key] {

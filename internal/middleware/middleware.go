@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -156,7 +157,13 @@ func rateLimitMiddleware(shared rateLimiter, maxReq int, window time.Duration, e
 		}
 
 		if !allowed {
-			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "Rate limit exceeded"})
+			retryAfterSeconds := int((window + time.Second - 1) / time.Second)
+			c.Header("Retry-After", strconv.Itoa(retryAfterSeconds))
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+				"error":               "Please wait before trying again.",
+				"code":                "EMID001",
+				"retry_after_seconds": retryAfterSeconds,
+			})
 			return
 		}
 		c.Next()

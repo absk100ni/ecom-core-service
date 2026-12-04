@@ -515,21 +515,36 @@ func (h *Handler) Track(c *gin.Context) {
 
 	// Fetch tracking events if shipped
 	var tracking *struct {
-		AWB         string                 `json:"awb,omitempty"`
-		CourierName string                 `json:"courier_name,omitempty"`
-		Events      []models.TrackingEvent `json:"events,omitempty"`
+		AWB                  string                 `json:"awb,omitempty"`
+		CourierName          string                 `json:"courier_name,omitempty"`
+		TrackingURL          string                 `json:"tracking_url,omitempty"`
+		Status               string                 `json:"status,omitempty"`
+		ProviderStatus       string                 `json:"provider_status,omitempty"`
+		ExpectedDeliveryDate string                 `json:"expected_delivery_date,omitempty"`
+		LastUpdated          *time.Time             `json:"last_updated,omitempty"`
+		Events               []models.TrackingEvent `json:"events,omitempty"`
 	}
 	if o.ShipmentID != "" {
 		var shipment models.Shipment
 		if err := h.db.Collection("shipments").FindOne(ctx, bson.M{"order_id": o.ID}).Decode(&shipment); err == nil {
 			tracking = &struct {
-				AWB         string                 `json:"awb,omitempty"`
-				CourierName string                 `json:"courier_name,omitempty"`
-				Events      []models.TrackingEvent `json:"events,omitempty"`
+				AWB                  string                 `json:"awb,omitempty"`
+				CourierName          string                 `json:"courier_name,omitempty"`
+				TrackingURL          string                 `json:"tracking_url,omitempty"`
+				Status               string                 `json:"status,omitempty"`
+				ProviderStatus       string                 `json:"provider_status,omitempty"`
+				ExpectedDeliveryDate string                 `json:"expected_delivery_date,omitempty"`
+				LastUpdated          *time.Time             `json:"last_updated,omitempty"`
+				Events               []models.TrackingEvent `json:"events,omitempty"`
 			}{
-				AWB:         shipment.AWB,
-				CourierName: shipment.CourierName,
-				Events:      shipment.Events,
+				AWB:                  shipment.AWB,
+				CourierName:          shipment.CourierName,
+				TrackingURL:          shipment.TrackingURL,
+				Status:               shipment.Status,
+				ProviderStatus:       shipment.ProviderStatus,
+				ExpectedDeliveryDate: shipment.EstDelivery,
+				LastUpdated:          shipment.LastTrackingPollAt,
+				Events:               shipment.Events,
 			}
 		}
 	}
