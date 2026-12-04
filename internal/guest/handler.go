@@ -35,6 +35,10 @@ var log = logger.New("GUEST", "CHECKOUT")
 var phoneRegex = regexp.MustCompile(`^\d{10}$`)
 var pincodeRegex = regexp.MustCompile(`^[1-9]\d{5}$`)
 
+type customerTrackingProvider interface {
+	CustomerTrackingSnapshot(ctx context.Context, orderID string) (models.Shipment, string, error)
+}
+
 // Handler holds dependencies for guest checkout routes.
 type Handler struct {
 	db       *mongo.Database
@@ -43,11 +47,17 @@ type Handler struct {
 	paymentH *payment.Handler
 	invoiceH *invoice.Handler
 	returnsH *returnsPkg.Handler
+	tracking customerTrackingProvider
 }
 
 // NewHandler creates a guest checkout handler.
 func NewHandler(db *mongo.Database, cfg *config.Config, orderH *order.Handler, paymentH *payment.Handler, invoiceH *invoice.Handler, returnsH *returnsPkg.Handler) *Handler {
 	return &Handler{db: db, cfg: cfg, orderH: orderH, paymentH: paymentH, invoiceH: invoiceH, returnsH: returnsH}
+}
+
+func (h *Handler) WithTrackingProvider(provider customerTrackingProvider) *Handler {
+	h.tracking = provider
+	return h
 }
 
 // ==================== GUEST TOKEN ====================
@@ -486,7 +496,7 @@ func (h *Handler) Track(c *gin.Context) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	var o models.Order
@@ -513,38 +523,39 @@ func (h *Handler) Track(c *gin.Context) {
 		items[i] = safeItem{ProductID: it.ProductID, VariantID: it.VariantID, Name: it.Name, VariantLabel: it.VariantLabel, Quantity: it.Quantity, Image: it.Image, Price: it.Price}
 	}
 
-	// Fetch tracking events if shipped
-	var tracking *struct {
-		AWB                  string                 `json:"awb,omitempty"`
-		CourierName          string                 `json:"courier_name,omitempty"`
-		TrackingURL          string                 `json:"tracking_url,omitempty"`
-		Status               string                 `json:"status,omitempty"`
-		ProviderStatus       string                 `json:"provider_status,omitempty"`
-		ExpectedDeliveryDate string                 `json:"expected_delivery_date,omitempty"`
-		LastUpdated          *time.Time             `json:"last_updated,omitempty"`
-		Events               []models.TrackingEvent `json:"events,omitempty"`
+	// Refresh a cached Shipmozo snapshot on demand. Customer output is reduced to
+	// three stable states; detailed scan history stays on Shipmozo.
+	type safeTracking struct {
+		AWB                  string     `json:"awb,omitempty"`
+		CourierName          string     `json:"courier_name,omitempty"`
+		TrackingURL          string     `json:"tracking_url,omitempty"`
+		CustomerStatus       string     `json:"customer_status"`
+		ExpectedDeliveryDate string     `json:"expected_delivery_date,omitempty"`
+		LastUpdated          *time.Time `json:"last_updated,omitempty"`
 	}
+	var tracking *safeTracking
 	if o.ShipmentID != "" {
 		var shipment models.Shipment
-		if err := h.db.Collection("shipments").FindOne(ctx, bson.M{"order_id": o.ID}).Decode(&shipment); err == nil {
-			tracking = &struct {
-				AWB                  string                 `json:"awb,omitempty"`
-				CourierName          string                 `json:"courier_name,omitempty"`
-				TrackingURL          string                 `json:"tracking_url,omitempty"`
-				Status               string                 `json:"status,omitempty"`
-				ProviderStatus       string                 `json:"provider_status,omitempty"`
-				ExpectedDeliveryDate string                 `json:"expected_delivery_date,omitempty"`
-				LastUpdated          *time.Time             `json:"last_updated,omitempty"`
-				Events               []models.TrackingEvent `json:"events,omitempty"`
-			}{
+		customerStatus := "order_placed"
+		var trackingErr error
+		if h.tracking != nil {
+			shipment, customerStatus, trackingErr = h.tracking.CustomerTrackingSnapshot(ctx, o.ID)
+		} else {
+			trackingErr = h.db.Collection("shipments").FindOne(ctx, bson.M{"order_id": o.ID}).Decode(&shipment)
+			if shipment.Status == "out_for_delivery" {
+				customerStatus = "out_for_delivery"
+			} else if shipment.Status == "delivered" {
+				customerStatus = "delivered"
+			}
+		}
+		if trackingErr == nil {
+			tracking = &safeTracking{
 				AWB:                  shipment.AWB,
 				CourierName:          shipment.CourierName,
 				TrackingURL:          shipment.TrackingURL,
-				Status:               shipment.Status,
-				ProviderStatus:       shipment.ProviderStatus,
+				CustomerStatus:       customerStatus,
 				ExpectedDeliveryDate: shipment.EstDelivery,
 				LastUpdated:          shipment.LastTrackingPollAt,
-				Events:               shipment.Events,
 			}
 		}
 	}

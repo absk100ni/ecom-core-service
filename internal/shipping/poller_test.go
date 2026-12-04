@@ -4,16 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"ecom-core-service/internal/config"
 	"ecom-core-service/internal/models"
 )
-
-func TestNewHandlerInitializesTrackingPollerOwner(t *testing.T) {
-	handler := NewHandler(nil, &config.Config{}, nil)
-	if handler.trackingPollerOwner == "" {
-		t.Fatal("tracking poller owner must be initialized once per handler")
-	}
-}
 
 func TestNormalizeProviderStatus(t *testing.T) {
 	tests := []struct {
@@ -23,6 +15,8 @@ func TestNormalizeProviderStatus(t *testing.T) {
 		{"Pickup Pending", "booked", false},
 		{"In Transit", "in_transit", false},
 		{"Out For Delivery", "out_for_delivery", false},
+		{"Delivery Failed", "delivery_failed", false},
+		{"Undelivered", "delivery_failed", false},
 		{"Delivered", "delivered", true},
 		{"RTO In-Transit", "rto_in_transit", false},
 		{"RTO Delivered", "rto_delivered", true},
@@ -36,24 +30,59 @@ func TestNormalizeProviderStatus(t *testing.T) {
 	}
 }
 
-func TestAdaptiveTrackingIntervals(t *testing.T) {
-	if trackingWakeInterval != 5*time.Minute || assignmentSyncInterval != 10*time.Minute {
-		t.Fatal("background tracking cadence changed unexpectedly")
+func TestAssignmentSyncAndOnDemandFreshness(t *testing.T) {
+	if assignmentWakeInterval != 5*time.Minute || assignmentSyncInterval != 10*time.Minute {
+		t.Fatal("manual assignment sync cadence changed unexpectedly")
 	}
-	if trackingInterval("booked") != time.Hour {
-		t.Fatal("booked shipments should poll hourly while awaiting pickup")
+	if customerSnapshotFreshness != 15*time.Minute {
+		t.Fatal("customer Shipmozo snapshot cache must remain 15 minutes")
 	}
-	if trackingInterval("in_transit") != time.Hour {
-		t.Fatal("in-transit shipments should poll hourly")
+	if assignmentBackoff(1) != 30*time.Minute || assignmentBackoff(4) != 4*time.Hour || assignmentBackoff(20) != 4*time.Hour {
+		t.Fatal("unexpected assignment backoff schedule")
 	}
-	if trackingInterval("out_for_delivery") != 30*time.Minute {
-		t.Fatal("out-for-delivery shipments should poll every 30 minutes")
+}
+
+func TestCustomerSnapshotRefreshIsOnDemandAndCached(t *testing.T) {
+	now := time.Now()
+	fresh := now.Add(-5 * time.Minute)
+	stale := now.Add(-20 * time.Minute)
+	tests := []struct {
+		name     string
+		shipment models.Shipment
+		want     bool
+	}{
+		{"never fetched", models.Shipment{}, true},
+		{"fresh cache", models.Shipment{LastTrackingPollAt: &fresh}, false},
+		{"stale cache", models.Shipment{LastTrackingPollAt: &stale}, true},
+		{"terminal never refreshes", models.Shipment{LastTrackingPollAt: &stale, TrackingTerminal: true}, false},
 	}
-	if trackingInterval("rto_in_transit") != 2*time.Hour {
-		t.Fatal("return-to-origin shipments should poll every two hours")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := shouldRefreshCustomerSnapshot(&tt.shipment, now); got != tt.want {
+				t.Fatalf("refresh = %v, want %v", got, tt.want)
+			}
+		})
 	}
-	if trackingBackoff(1) != 30*time.Minute || trackingBackoff(4) != 4*time.Hour || trackingBackoff(20) != 4*time.Hour {
-		t.Fatal("unexpected backoff schedule")
+}
+
+func TestCustomerTrackingStatusUsesThreeStates(t *testing.T) {
+	tests := []struct {
+		providerStatus string
+		storedStatus   string
+		want           string
+	}{
+		{"Pickup Pending", "booked", "order_placed"},
+		{"In Transit", "in_transit", "order_placed"},
+		{"Out For Delivery", "out_for_delivery", "out_for_delivery"},
+		{"Delivered", "delivered", "delivered"},
+		{"", "delivered", "delivered"},
+		{"Delivery Failed", "delivery_failed", "order_placed"},
+	}
+	for _, tt := range tests {
+		shipment := models.Shipment{ProviderStatus: tt.providerStatus, Status: tt.storedStatus}
+		if got := customerTrackingStatus(&shipment); got != tt.want {
+			t.Errorf("provider=%q stored=%q => %q, want %q", tt.providerStatus, tt.storedStatus, got, tt.want)
+		}
 	}
 }
 

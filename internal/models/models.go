@@ -235,7 +235,6 @@ type Shipment struct {
 	EstDelivery          string          `json:"est_delivery,omitempty" bson:"est_delivery,omitempty"`
 	ProviderStatus       string          `json:"provider_status,omitempty" bson:"provider_status,omitempty"`
 	LastTrackingPollAt   *time.Time      `json:"last_tracking_poll_at,omitempty" bson:"last_tracking_poll_at,omitempty"`
-	NextTrackingPollAt   time.Time       `json:"next_tracking_poll_at,omitempty" bson:"next_tracking_poll_at,omitempty"`
 	TrackingPollFailures int             `json:"tracking_poll_failures" bson:"tracking_poll_failures"`
 	TrackingTerminal     bool            `json:"tracking_terminal" bson:"tracking_terminal"`
 	TrackingLeaseUntil   time.Time       `json:"-" bson:"tracking_lease_until,omitempty"`

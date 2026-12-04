@@ -2,7 +2,6 @@ package shipping
 
 import (
 	"context"
-	"math/rand"
 	"strings"
 	"sync"
 	"time"
@@ -16,21 +15,24 @@ import (
 )
 
 const (
-	trackingWakeInterval   = 5 * time.Minute
-	assignmentSyncInterval = 10 * time.Minute
-	trackingBatchSize      = 25
-	trackingConcurrency    = 3
+	assignmentWakeInterval    = 5 * time.Minute
+	assignmentSyncInterval    = 10 * time.Minute
+	customerSnapshotFreshness = 15 * time.Minute
+	trackingBatchSize         = 25
+	trackingConcurrency       = 3
 )
 
-func (h *Handler) StartTrackingPoller(ctx context.Context) {
+// StartAssignmentSync only discovers AWBs created by manual Shipmozo courier
+// assignment. Shipment status itself is refreshed on demand when a customer
+// opens tracking; there is no background shipment-status poller.
+func (h *Handler) StartAssignmentSync(ctx context.Context) {
 	if h.cfg.ShipmozoPublicKey == "" || h.cfg.ShipmozoPrivateKey == "" {
 		return
 	}
 	go func() {
 		h.backfillTrackingURLs(ctx)
 		h.syncPushedOrders(ctx)
-		h.pollTrackingBatch(ctx)
-		ticker := time.NewTicker(trackingWakeInterval)
+		ticker := time.NewTicker(assignmentWakeInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -38,11 +40,10 @@ func (h *Handler) StartTrackingPoller(ctx context.Context) {
 				return
 			case <-ticker.C:
 				h.syncPushedOrders(ctx)
-				h.pollTrackingBatch(ctx)
 			}
 		}
 	}()
-	log.Info("TRACK_POLLER", "Started", "wake_minutes", int(trackingWakeInterval.Minutes()), "batch_size", trackingBatchSize, "concurrency", trackingConcurrency)
+	log.Info("ASSIGNMENT_SYNC", "Started", "wake_minutes", int(assignmentWakeInterval.Minutes()), "batch_size", trackingBatchSize, "concurrency", trackingConcurrency)
 }
 
 // backfillTrackingURLs upgrades shipments imported before public Shipmozo links
@@ -145,7 +146,7 @@ func (h *Handler) syncPushedOrder(parent context.Context, order *models.Order) {
 	detail, detailErr := h.provider.GetOrderDetail(ctx, order.ShipmozoOrderID)
 	if detailErr != nil {
 		_, _ = h.db.Collection("orders").UpdateOne(parent, bson.M{"_id": order.ID}, bson.M{
-			"$set": bson.M{"shipmozo_sync_at": now.Add(trackingBackoff(1)), "updated_at": now},
+			"$set": bson.M{"shipmozo_sync_at": now.Add(assignmentBackoff(1)), "updated_at": now},
 			"$inc": bson.M{"shipmozo_sync_failures": 1}, "$unset": bson.M{"shipmozo_sync_lease_until": ""},
 		})
 		log.Warn("ORDER_SYNC", "Shipmozo order detail lookup failed", "order_id", order.ID, "err", detailErr)
@@ -198,7 +199,7 @@ func (h *Handler) syncPushedOrder(parent context.Context, order *models.Order) {
 	shipment := models.Shipment{
 		ID: uuid.NewString(), OrderID: order.ID, Provider: "shipmozo", AWB: detail.AWB,
 		CourierName: detail.CourierName, TrackingURL: trackingURL, Status: status, ProviderStatus: detail.Status,
-		NextTrackingPollAt: now, TrackingTerminal: terminal, CreatedAt: now, UpdatedAt: now,
+		TrackingTerminal: terminal, CreatedAt: now, UpdatedAt: now,
 	}
 	_, insertErr := h.db.Collection("shipments").InsertOne(parent, shipment)
 	if insertErr != nil && !mongo.IsDuplicateKeyError(insertErr) {
@@ -234,49 +235,41 @@ func (h *Handler) syncPushedOrder(parent context.Context, order *models.Order) {
 	log.Info("ORDER_SYNC", "Imported manual Shipmozo courier assignment", "order_id", order.ID, "awb", shipment.AWB)
 }
 
-func (h *Handler) pollTrackingBatch(parent context.Context) {
-	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
-	defer cancel()
-	if !h.acquireTrackingLease(ctx) {
-		return
+// CustomerTrackingSnapshot returns a cached shipment snapshot and refreshes it
+// from Shipmozo only when a customer opens tracking and the cache is stale.
+// A per-shipment lease inside pollShipment collapses concurrent page loads.
+func (h *Handler) CustomerTrackingSnapshot(parent context.Context, orderID string) (models.Shipment, string, error) {
+	var shipment models.Shipment
+	if err := h.db.Collection("shipments").FindOne(parent, bson.M{"order_id": orderID}).Decode(&shipment); err != nil {
+		return shipment, "", err
 	}
-	now := time.Now()
-	filter := bson.M{"provider": "shipmozo", "awb": bson.M{"$ne": ""}, "tracking_terminal": bson.M{"$ne": true}, "$or": []bson.M{{"next_tracking_poll_at": bson.M{"$lte": now}}, {"next_tracking_poll_at": bson.M{"$exists": false}}}}
-	cursor, err := h.db.Collection("shipments").Find(ctx, filter, options.Find().SetSort(bson.D{{Key: "next_tracking_poll_at", Value: 1}}).SetLimit(trackingBatchSize))
-	if err != nil {
-		log.Error("TRACK_POLLER", "Query failed", "err", err)
-		return
+	if shouldRefreshCustomerSnapshot(&shipment, time.Now()) {
+		h.pollShipment(parent, &shipment)
+		_ = h.db.Collection("shipments").FindOne(parent, bson.M{"order_id": orderID}).Decode(&shipment)
 	}
-	var shipments []models.Shipment
-	if err := cursor.All(ctx, &shipments); err != nil {
-		cursor.Close(ctx)
-		return
-	}
-	cursor.Close(ctx)
-	sem := make(chan struct{}, trackingConcurrency)
-	var wg sync.WaitGroup
-	for _, shipment := range shipments {
-		shipment := shipment
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			h.pollShipment(parent, &shipment)
-		}()
-	}
-	wg.Wait()
+	return shipment, customerTrackingStatus(&shipment), nil
 }
 
-func (h *Handler) acquireTrackingLease(ctx context.Context) bool {
-	now := time.Now()
-	owner := h.trackingPollerOwner
-	if owner == "" {
-		owner = uuid.NewString()
-		h.trackingPollerOwner = owner
+func shouldRefreshCustomerSnapshot(shipment *models.Shipment, now time.Time) bool {
+	if shipment.TrackingTerminal {
+		return false
 	}
-	result := h.db.Collection("ops_leases").FindOneAndUpdate(ctx, bson.M{"_id": "shipmozo-tracking-poller", "$or": []bson.M{{"expires_at": bson.M{"$lt": now}}, {"owner": owner}}}, bson.M{"$set": bson.M{"owner": owner, "expires_at": now.Add(4 * time.Minute), "updated_at": now}}, options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After))
-	return result.Err() == nil
+	return shipment.LastTrackingPollAt == nil || now.Sub(*shipment.LastTrackingPollAt) >= customerSnapshotFreshness
+}
+
+func customerTrackingStatus(shipment *models.Shipment) string {
+	status, _ := normalizeProviderStatus(shipment.ProviderStatus)
+	if status == "" {
+		status = shipment.Status
+	}
+	switch status {
+	case "delivered":
+		return "delivered"
+	case "out_for_delivery":
+		return "out_for_delivery"
+	default:
+		return "order_placed"
+	}
 }
 
 func (h *Handler) pollShipment(parent context.Context, shipment *models.Shipment) {
@@ -299,21 +292,16 @@ func (h *Handler) pollShipment(parent context.Context, shipment *models.Shipment
 	)
 	status, terminal := normalizeProviderStatus(snapshot.CurrentStatus)
 	events := mergeTrackingEvents(shipment.Events, snapshot.Events)
-	next := now.Add(withJitter(trackingInterval(status)))
-	update := bson.M{"$set": bson.M{"provider_status": snapshot.CurrentStatus, "status": status, "events": events, "est_delivery": snapshot.ExpectedDeliveryDate, "last_tracking_poll_at": now, "next_tracking_poll_at": next, "tracking_poll_failures": 0, "tracking_terminal": terminal, "updated_at": now}, "$unset": bson.M{"tracking_lease_until": ""}}
-	if terminal {
-		update["$unset"].(bson.M)["next_tracking_poll_at"] = ""
-	}
+	update := bson.M{"$set": bson.M{"provider_status": snapshot.CurrentStatus, "status": status, "events": events, "est_delivery": snapshot.ExpectedDeliveryDate, "last_tracking_poll_at": now, "tracking_poll_failures": 0, "tracking_terminal": terminal, "updated_at": now}, "$unset": bson.M{"tracking_lease_until": "", "next_tracking_poll_at": ""}}
 	_, _ = h.db.Collection("shipments").UpdateOne(parent, bson.M{"_id": shipment.ID}, update)
 	h.updateOrderFromTracking(parent, shipment.OrderID, status, now)
 }
 
 func (h *Handler) recordTrackingFailure(ctx context.Context, shipment *models.Shipment, trackErr error) {
 	failures := shipment.TrackingPollFailures + 1
-	delay := trackingBackoff(failures)
 	now := time.Now()
-	_, _ = h.db.Collection("shipments").UpdateOne(ctx, bson.M{"_id": shipment.ID}, bson.M{"$set": bson.M{"last_tracking_poll_at": now, "next_tracking_poll_at": now.Add(delay), "updated_at": now}, "$inc": bson.M{"tracking_poll_failures": 1}, "$unset": bson.M{"tracking_lease_until": ""}})
-	log.Warn("TRACK_POLLER", "Tracking poll failed", "shipment_id", shipment.ID, "failures", failures, "next_minutes", int(delay.Minutes()), "err", trackErr)
+	_, _ = h.db.Collection("shipments").UpdateOne(ctx, bson.M{"_id": shipment.ID}, bson.M{"$set": bson.M{"last_tracking_poll_at": now, "updated_at": now}, "$inc": bson.M{"tracking_poll_failures": 1}, "$unset": bson.M{"tracking_lease_until": "", "next_tracking_poll_at": ""}})
+	log.Warn("TRACK_ON_DEMAND", "Tracking refresh failed; serving cached status", "shipment_id", shipment.ID, "failures", failures, "err", trackErr)
 	if failures >= 8 {
 		_, _ = h.db.Collection("ops_anomalies").UpdateOne(ctx, bson.M{"_id": "OPS_TRACKING_POLL_FAILED:" + shipment.ID}, bson.M{"$set": bson.M{"event_code": "OPS_TRACKING_POLL_FAILED", "severity": "high", "resource_type": "shipment", "resource_id": shipment.ID, "summary": "Shipmozo tracking repeatedly failed", "recommendation": "Check Shipmozo availability and the AWB before manual action", "active": true, "last_seen": now}, "$setOnInsert": bson.M{"first_seen": now}, "$inc": bson.M{"occurrences": 1}}, options.Update().SetUpsert(true))
 	}
@@ -366,14 +354,14 @@ func normalizeProviderStatus(raw string) (string, bool) {
 		return "rto_delivered", true
 	case strings.Contains(value, "rto"):
 		return "rto_in_transit", false
+	case strings.Contains(value, "ndr") || strings.Contains(value, "undeliver") || strings.Contains(value, "failed"):
+		return "delivery_failed", false
 	case strings.Contains(value, "deliver") && !strings.Contains(value, "out_for"):
 		return "delivered", true
 	case strings.Contains(value, "cancel"):
 		return "cancelled", true
 	case strings.Contains(value, "out_for_delivery") || strings.Contains(value, "ofd"):
 		return "out_for_delivery", false
-	case strings.Contains(value, "ndr") || strings.Contains(value, "undeliver") || strings.Contains(value, "failed"):
-		return "delivery_failed", false
 	case strings.Contains(value, "picked") || strings.Contains(value, "pickup_done"):
 		return "picked_up", false
 	case strings.Contains(value, "transit") || strings.Contains(value, "destination_hub"):
@@ -385,19 +373,7 @@ func normalizeProviderStatus(raw string) (string, bool) {
 	}
 }
 
-func trackingInterval(status string) time.Duration {
-	switch status {
-	case "out_for_delivery":
-		return 30 * time.Minute
-	case "booked", "in_transit", "picked_up", "delivery_failed":
-		return 60 * time.Minute
-	case "rto_in_transit":
-		return 2 * time.Hour
-	default:
-		return 60 * time.Minute
-	}
-}
-func trackingBackoff(failures int) time.Duration {
+func assignmentBackoff(failures int) time.Duration {
 	intervals := []time.Duration{30 * time.Minute, time.Hour, 2 * time.Hour, 4 * time.Hour}
 	index := failures - 1
 	if index < 0 {
@@ -407,13 +383,6 @@ func trackingBackoff(failures int) time.Duration {
 		index = len(intervals) - 1
 	}
 	return intervals[index]
-}
-func withJitter(base time.Duration) time.Duration {
-	spread := int64(base) / 10
-	if spread <= 0 {
-		return base
-	}
-	return base + time.Duration(rand.Int63n(spread*2+1)-spread)
 }
 
 func mergeTrackingEvents(existing, incoming []models.TrackingEvent) []models.TrackingEvent {

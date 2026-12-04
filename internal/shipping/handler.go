@@ -23,16 +23,15 @@ var log = logger.New("SHIPPING", "LOGISTICS")
 var _ = errcodes.EShipCreateFailed
 
 type Handler struct {
-	db                  *mongo.Database
-	cfg                 *config.Config
-	cache               *cache.Cache
-	provider            CourierProvider
-	notifier            *notify.Notifier
-	trackingPollerOwner string
+	db       *mongo.Database
+	cfg      *config.Config
+	cache    *cache.Cache
+	provider CourierProvider
+	notifier *notify.Notifier
 }
 
 func NewHandler(db *mongo.Database, cfg *config.Config, c *cache.Cache) *Handler {
-	return &Handler{db: db, cfg: cfg, cache: c, provider: ProviderFromConfig(cfg), trackingPollerOwner: uuid.NewString()}
+	return &Handler{db: db, cfg: cfg, cache: c, provider: ProviderFromConfig(cfg)}
 }
 
 // WithNotifier injects the notification service (optional — nil means no notifications).
@@ -233,22 +232,21 @@ func (h *Handler) CreateShipment(c *gin.Context) {
 	}
 
 	shipment := models.Shipment{
-		ID:                 uuid.New().String(),
-		OrderID:            order.ID,
-		Provider:           "shipmozo",
-		AWB:                result.AWB,
-		CourierName:        result.CourierName,
-		TrackingURL:        result.TrackingURL,
-		LabelURL:           result.LabelURL,
-		Status:             "booked",
-		ProviderStatus:     "booked",
-		NextTrackingPollAt: time.Now().Add(60 * time.Minute),
-		Weight:             weightGrams,
-		Length:             lengthCM,
-		Width:              widthCM,
-		Height:             heightCM,
-		CreatedAt:          time.Now(),
-		UpdatedAt:          time.Now(),
+		ID:             uuid.New().String(),
+		OrderID:        order.ID,
+		Provider:       "shipmozo",
+		AWB:            result.AWB,
+		CourierName:    result.CourierName,
+		TrackingURL:    result.TrackingURL,
+		LabelURL:       result.LabelURL,
+		Status:         "booked",
+		ProviderStatus: "booked",
+		Weight:         weightGrams,
+		Length:         lengthCM,
+		Width:          widthCM,
+		Height:         heightCM,
+		CreatedAt:      time.Now(),
+		UpdatedAt:      time.Now(),
 	}
 	if _, err := h.db.Collection("shipments").InsertOne(ctx, shipment); err != nil {
 		bookingComplete = true // keep the lock: provider outcome must be reconciled before retry
@@ -303,7 +301,7 @@ func (h *Handler) Track(c *gin.Context) {
 	}
 	userID := c.GetString("user_id")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	// Verify ownership
@@ -313,8 +311,8 @@ func (h *Handler) Track(c *gin.Context) {
 		return
 	}
 
-	var shipment models.Shipment
-	if err := h.db.Collection("shipments").FindOne(ctx, bson.M{"order_id": orderID}).Decode(&shipment); err != nil {
+	shipment, customerStatus, err := h.CustomerTrackingSnapshot(ctx, orderID)
+	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Shipment not found", "code": errcodes.EShipNotFound.Code})
 		return
 	}
@@ -323,7 +321,8 @@ func (h *Handler) Track(c *gin.Context) {
 		events = []models.TrackingEvent{}
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"status": shipment.Status, "provider_status": shipment.ProviderStatus,
+		"customer_status": customerStatus,
+		"status":          shipment.Status, "provider_status": shipment.ProviderStatus,
 		"awb": shipment.AWB, "courier": shipment.CourierName,
 		"tracking_url": shipment.TrackingURL, "expected_delivery_date": shipment.EstDelivery,
 		"last_updated": shipment.LastTrackingPollAt, "events": events,

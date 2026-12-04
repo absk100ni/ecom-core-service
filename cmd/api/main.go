@@ -201,7 +201,7 @@ func main() {
 	orderH.WithCreditNoteIssuer(invoiceH)
 	returnsH := returns.NewHandler(db, cfg)
 	contactH := contact.NewHandler(db, cfg, appCache, notifier)
-	guestH := guest.NewHandler(db, cfg, orderH, paymentH, invoiceH, returnsH)
+	guestH := guest.NewHandler(db, cfg, orderH, paymentH, invoiceH, returnsH).WithTrackingProvider(shippingH)
 
 	// Seed admin and fail closed if production would start without any operator.
 	adminH.SeedAdmin()
@@ -217,7 +217,7 @@ func main() {
 	monitorCtx, stopMonitor := context.WithCancel(context.Background())
 	defer stopMonitor()
 	opsService.Start(monitorCtx)
-	shippingH.StartTrackingPoller(monitorCtx)
+	shippingH.StartAssignmentSync(monitorCtx)
 
 	featureFlagService := featureflags.New(db, cfg)
 	if err := featureFlagService.Seed(context.Background()); err != nil {
@@ -462,7 +462,6 @@ func ensureIndexes(db *mongo.Database) {
 		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "created_at", Value: -1}}}},
 		{"payments", mongo.IndexModel{Keys: bson.D{{Key: "order_id", Value: 1}}}},
 		{"payments", mongo.IndexModel{Keys: bson.D{{Key: "razorpay_order_id", Value: 1}}}},
-		{"shipments", mongo.IndexModel{Keys: bson.D{{Key: "tracking_terminal", Value: 1}, {Key: "next_tracking_poll_at", Value: 1}}}},
 		{"coupons", mongo.IndexModel{Keys: bson.D{{Key: "code", Value: 1}}, Options: options.Index().SetUnique(true)}},
 		{"wishlists", mongo.IndexModel{Keys: bson.D{{Key: "user_id", Value: 1}}, Options: options.Index().SetUnique(true)}},
 		{"reviews", mongo.IndexModel{Keys: bson.D{{Key: "product_id", Value: 1}, {Key: "created_at", Value: -1}}}},
