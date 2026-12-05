@@ -276,19 +276,20 @@ type InventoryItem struct {
 
 // ==================== COUPON ====================
 type Coupon struct {
-	ID          string    `json:"id" bson:"_id,omitempty"`
-	Code        string    `json:"code" bson:"code" binding:"required"`
-	Type        string    `json:"type" bson:"type" binding:"required"` // percentage, fixed
-	Value       int       `json:"value" bson:"value" binding:"required,gt=0"`
-	MinOrder    int       `json:"min_order" bson:"min_order"`
-	MaxDiscount int       `json:"max_discount,omitempty" bson:"max_discount,omitempty"`
-	UsageLimit  int       `json:"usage_limit" bson:"usage_limit"`
-	UsedCount   int       `json:"used_count" bson:"used_count"`
-	IsActive    bool      `json:"is_active" bson:"is_active"`
-	Description string    `json:"description,omitempty" bson:"description,omitempty"`
-	ExpiresAt   time.Time `json:"expires_at" bson:"expires_at"`
-	CreatedAt   time.Time `json:"created_at" bson:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at" bson:"updated_at"`
+	ID          string     `json:"id" bson:"_id,omitempty"`
+	Code        string     `json:"code" bson:"code" binding:"required"`
+	Type        string     `json:"type" bson:"type" binding:"required"` // percentage, fixed
+	Value       int        `json:"value" bson:"value" binding:"required,gt=0"`
+	MinOrder    int        `json:"min_order" bson:"min_order"`
+	MaxDiscount int        `json:"max_discount,omitempty" bson:"max_discount,omitempty"`
+	UsageLimit  int        `json:"usage_limit" bson:"usage_limit"`
+	UsedCount   int        `json:"used_count" bson:"used_count"`
+	IsActive    bool       `json:"is_active" bson:"is_active"`
+	Description string     `json:"description,omitempty" bson:"description,omitempty"`
+	ExpiresAt   time.Time  `json:"expires_at" bson:"expires_at"`
+	DeletedAt   *time.Time `json:"deleted_at,omitempty" bson:"deleted_at,omitempty"`
+	CreatedAt   time.Time  `json:"created_at" bson:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at" bson:"updated_at"`
 }
 
 // ==================== WISHLIST ====================

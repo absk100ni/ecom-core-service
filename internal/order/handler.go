@@ -386,6 +386,7 @@ func (h *Handler) buildOrder(ctx context.Context, userID string, cartItems []mod
 		couponErr := h.db.Collection("coupons").FindOneAndUpdate(ctx,
 			bson.M{
 				"code": couponCode, "is_active": true,
+				"deleted_at": bson.M{"$exists": false},
 				"min_order":  bson.M{"$lte": subtotal},
 				"expires_at": bson.M{"$gt": time.Now()},
 				"$expr":      bson.M{"$lt": []interface{}{"$used_count", "$usage_limit"}},

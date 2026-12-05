@@ -58,12 +58,56 @@ func serve(handler *Handler, method, path string, body interface{}) *httptest.Re
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	router.POST("/admin/coupons", handler.Create)
+	router.GET("/admin/coupons", handler.List)
 	router.PUT("/admin/coupons/:id", handler.Update)
+	router.DELETE("/admin/coupons/:id", handler.Delete)
 	router.POST("/coupons/validate", handler.Validate)
 	payload, _ := json.Marshal(body)
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, httptest.NewRequest(method, path, bytes.NewReader(payload)))
 	return recorder
+}
+
+func TestDeletedCouponIsHiddenAndCannotValidate(t *testing.T) {
+	db := couponTestDB(t)
+	handler := NewHandler(db)
+	created := serve(handler, http.MethodPost, "/admin/coupons", map[string]interface{}{
+		"code": "REMOVE10", "type": "percentage", "value": 10, "usage_limit": 10, "expires_at": "2031-06-30", "is_active": true,
+	})
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create failed: %d %s", created.Code, created.Body.String())
+	}
+	var coupon models.Coupon
+	if err := json.Unmarshal(created.Body.Bytes(), &coupon); err != nil {
+		t.Fatal(err)
+	}
+	deleted := serve(handler, http.MethodDelete, "/admin/coupons/"+coupon.ID, nil)
+	if deleted.Code != http.StatusOK {
+		t.Fatalf("delete failed: %d %s", deleted.Code, deleted.Body.String())
+	}
+	listed := serve(handler, http.MethodGet, "/admin/coupons", nil)
+	var listBody struct {
+		Coupons []models.Coupon `json:"coupons"`
+	}
+	if err := json.Unmarshal(listed.Body.Bytes(), &listBody); err != nil {
+		t.Fatal(err)
+	}
+	for _, visible := range listBody.Coupons {
+		if visible.ID == coupon.ID {
+			t.Fatal("deleted coupon remained visible in the admin list")
+		}
+	}
+	validated := serve(handler, http.MethodPost, "/coupons/validate", map[string]interface{}{"code": coupon.Code, "subtotal": 20000})
+	if validated.Code != http.StatusNotFound {
+		t.Fatalf("deleted coupon remained valid: %d %s", validated.Code, validated.Body.String())
+	}
+	var stored models.Coupon
+	if err := db.Collection("coupons").FindOne(context.Background(), bson.M{"_id": coupon.ID}).Decode(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.DeletedAt == nil || stored.IsActive {
+		t.Fatalf("coupon was not archived safely: %+v", stored)
+	}
 }
 
 func TestAdminCouponLifecycleStaysCheckoutCompatible(t *testing.T) {
