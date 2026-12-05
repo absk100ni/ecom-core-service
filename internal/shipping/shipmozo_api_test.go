@@ -6,12 +6,18 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"ecom-core-service/internal/config"
 	"ecom-core-service/internal/models"
+
+	"github.com/google/uuid"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 // Conformance tests against the documented Shipping API v1 spec
@@ -196,6 +202,48 @@ func TestShipmozoEnvelopeRejection(t *testing.T) {
 	_, err := testProvider(srv.URL).CreateShipment(context.Background(), ShipmentRequest{OrderNumber: "ORD-3", OrderDate: time.Now()})
 	if err == nil || !strings.Contains(err.Error(), "under verification") {
 		t.Fatalf("expected envelope rejection surfaced, got: %v", err)
+	}
+}
+
+func shippingTestDB(t *testing.T) *mongo.Database {
+	uri := os.Getenv("OPS_TEST_MONGO_URI")
+	if uri == "" {
+		t.Skip("set OPS_TEST_MONGO_URI for Mongo-backed shipping tests")
+	}
+	client, err := mongo.Connect(context.Background(), options.Client().ApplyURI(uri))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := client.Database("shipping_test_" + uuid.NewString())
+	t.Cleanup(func() { _ = db.Drop(context.Background()); _ = client.Disconnect(context.Background()) })
+	return db
+}
+
+func TestVerifyCancellationRefreshesShipmozoBeforeLocalCancel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/get-order-detail/provider-1" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		w.Write([]byte(`{"result":"1","message":"Success","data":[{"order_id":"provider-1","order_status":"CANCELLED"}]}`))
+	}))
+	defer srv.Close()
+
+	db := shippingTestDB(t)
+	order := models.Order{ID: "order-1", ShipmozoOrderID: "provider-1", ShipmozoPushStatus: "courier_assigned"}
+	if _, err := db.Collection("orders").InsertOne(context.Background(), order); err != nil {
+		t.Fatal(err)
+	}
+	handler := &Handler{db: db, provider: testProvider(srv.URL)}
+	resolved, err := handler.VerifyCancellation(context.Background(), &order)
+	if err != nil || !resolved {
+		t.Fatalf("resolved=%v err=%v", resolved, err)
+	}
+	var stored models.Order
+	if err := db.Collection("orders").FindOne(context.Background(), bson.M{"_id": order.ID}).Decode(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.ShipmozoPushStatus != "cancelled" || order.ShipmozoPushStatus != "cancelled" {
+		t.Fatalf("cancellation status was not synchronized: stored=%q memory=%q", stored.ShipmozoPushStatus, order.ShipmozoPushStatus)
 	}
 }
 

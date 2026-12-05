@@ -37,6 +37,35 @@ func NewHandler(db *mongo.Database, cfg *config.Config, c *cache.Cache) *Handler
 // WithNotifier injects the notification service (optional — nil means no notifications).
 func (h *Handler) WithNotifier(n *notify.Notifier) *Handler { h.notifier = n; return h }
 
+// VerifyCancellation checks Shipmozo directly before an admin cancellation.
+// This removes any dependency on a customer opening the tracking page first.
+func (h *Handler) VerifyCancellation(ctx context.Context, order *models.Order) (bool, error) {
+	if order.ShipmozoOrderID == "" {
+		return true, nil
+	}
+	status, _ := normalizeProviderStatus(order.ShipmozoPushStatus)
+	if status == "cancelled" {
+		return true, nil
+	}
+	detail, err := h.provider.GetOrderDetail(ctx, order.ShipmozoOrderID)
+	if err != nil {
+		return false, err
+	}
+	status, _ = normalizeProviderStatus(detail.Status)
+	if status != "cancelled" {
+		return false, nil
+	}
+	now := time.Now()
+	_, err = h.db.Collection("orders").UpdateOne(ctx, bson.M{"_id": order.ID}, bson.M{
+		"$set": bson.M{"shipmozo_push_status": "cancelled", "updated_at": now},
+	})
+	if err != nil {
+		return false, err
+	}
+	order.ShipmozoPushStatus = "cancelled"
+	return true, nil
+}
+
 // PushOrder creates an unassigned Shipmozo order for manual courier selection.
 func (h *Handler) PushOrder(c *gin.Context) {
 	query := c.Request.URL.Query()

@@ -185,6 +185,7 @@ func main() {
 	paymentH := payment.NewHandler(db, cfg)
 	shippingH := shipping.NewHandler(db, cfg, appCache)
 	orderH.WithServiceabilityChecker(shippingH)
+	orderH.WithCancellationVerifier(shippingH)
 	uploadH := upload.NewHandler(cfg)
 	couponH := coupon.NewHandler(db)
 	wishlistH := wishlist.NewHandler(db)

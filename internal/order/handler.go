@@ -78,18 +78,23 @@ type serviceabilityChecker interface {
 	IsServiceable(ctx context.Context, order *models.Order) (bool, error)
 }
 
+type shipmentCancellationVerifier interface {
+	VerifyCancellation(ctx context.Context, order *models.Order) (bool, error)
+}
+
 type creditNoteIssuer interface {
 	IssueCreditNote(ctx context.Context, order *models.Order, refundID string, amount int) error
 }
 
 type Handler struct {
-	db            *mongo.Database
-	cfg           *config.Config
-	useTxn        bool // true when the Mongo deployment supports multi-document transactions (replica set)
-	notifier      *notify.Notifier
-	shipping      serviceabilityChecker
-	creditNotes   creditNoteIssuer
-	refundPayment func(paymentID string, amount int) (string, error) // test hook; nil uses configured provider
+	db                   *mongo.Database
+	cfg                  *config.Config
+	useTxn               bool // true when the Mongo deployment supports multi-document transactions (replica set)
+	notifier             *notify.Notifier
+	shipping             serviceabilityChecker
+	cancellationVerifier shipmentCancellationVerifier
+	creditNotes          creditNoteIssuer
+	refundPayment        func(paymentID string, amount int) (string, error) // test hook; nil uses configured provider
 }
 
 func NewHandler(db *mongo.Database, cfg *config.Config) *Handler {
@@ -104,6 +109,11 @@ func (h *Handler) WithNotifier(n *notify.Notifier) *Handler { h.notifier = n; re
 // WithServiceabilityChecker makes the courier provider authoritative at checkout.
 func (h *Handler) WithServiceabilityChecker(checker serviceabilityChecker) *Handler {
 	h.shipping = checker
+	return h
+}
+
+func (h *Handler) WithCancellationVerifier(verifier shipmentCancellationVerifier) *Handler {
+	h.cancellationVerifier = verifier
 	return h
 }
 
@@ -891,13 +901,28 @@ func (h *Handler) UpdateStatus(c *gin.Context) {
 		return
 	}
 	if req.Status == "cancelled" && !providerCancellationResolved(&order) {
-		h.recordShipmentCancellationBlock(ctx, &order)
-		c.JSON(http.StatusConflict, gin.H{
-			"error":             "Cancel this order in Shipmozo first. Retry after provider cancellation is confirmed.",
-			"code":              errcodes.EOrdCancelFailed.Code,
-			"shipmozo_order_id": order.ShipmozoOrderID,
-		})
-		return
+		if h.cancellationVerifier != nil {
+			resolved, verifyErr := h.cancellationVerifier.VerifyCancellation(ctx, &order)
+			if verifyErr != nil {
+				c.JSON(http.StatusBadGateway, gin.H{
+					"error": "Shipmozo cancellation could not be verified. Please try again shortly.",
+					"code":  errcodes.EOrdCancelFailed.Code,
+				})
+				return
+			}
+			if resolved {
+				order.ShipmozoPushStatus = "cancelled"
+			}
+		}
+		if !providerCancellationResolved(&order) {
+			h.recordShipmentCancellationBlock(ctx, &order)
+			c.JSON(http.StatusConflict, gin.H{
+				"error":             "Cancel this order in Shipmozo first, then try again here.",
+				"code":              errcodes.EOrdCancelFailed.Code,
+				"shipmozo_order_id": order.ShipmozoOrderID,
+			})
+			return
+		}
 	}
 
 	now := time.Now()
