@@ -135,15 +135,29 @@ func TestInvoiceLinesRequireProductTaxData(t *testing.T) {
 
 func TestInvoiceLinesUseExplicitProductTaxData(t *testing.T) {
 	handler := &Handler{cfg: &config.Config{}}
-	order := &models.Order{Subtotal: 11800, Total: 11800, Items: []models.OrderItem{{ProductID: "product-1", Name: "Work Light", Price: 11800, Quantity: 1}}}
+	order := &models.Order{Subtotal: 11800, Total: 11800, Items: []models.OrderItem{{ProductID: "product-1", Name: "Work Light", SKU: "WL-1", VariantLabel: "Color: Blue", Image: "https://cdn.example.com/work-light.png", Price: 11800, Quantity: 1}}}
 	lines, err := handler.computeInvoiceLines(order, map[string]*models.Product{
 		"product-1": {ID: "product-1", GSTPercent: 18, HSNCode: "9405"},
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(lines) != 1 || lines[0].GSTRate != 18 || lines[0].HSN != "9405" || lines[0].GSTAmount != 1800 {
+	if len(lines) != 1 || lines[0].GSTRate != 18 || lines[0].HSN != "9405" || lines[0].GSTAmount != 1800 || lines[0].SKU != "WL-1" || lines[0].VariantLabel != "Color: Blue" || lines[0].ImageURL != "https://cdn.example.com/work-light.png" {
 		t.Fatalf("unexpected invoice line: %+v", lines)
+	}
+}
+
+func TestInvoiceLinesUseCatalogImageForLegacyOrder(t *testing.T) {
+	handler := &Handler{cfg: &config.Config{}}
+	order := &models.Order{Subtotal: 11800, Total: 11800, Items: []models.OrderItem{{ProductID: "product-1", Name: "Legacy Light", Price: 11800, Quantity: 1, GSTPercent: 18, HSNCode: "9405"}}}
+	lines, err := handler.computeInvoiceLines(order, map[string]*models.Product{
+		"product-1": {ID: "product-1", Thumbnail: "https://cdn.example.com/legacy-light.png"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lines[0].ImageURL != "https://cdn.example.com/legacy-light.png" {
+		t.Fatalf("legacy image = %q", lines[0].ImageURL)
 	}
 }
 
@@ -273,17 +287,41 @@ func TestConcurrentInvoiceAssignmentUsesOneNumber(t *testing.T) {
 }
 
 func TestInvoiceHTMLEscapesCustomerAndCatalogContent(t *testing.T) {
-	handler := &Handler{cfg: &config.Config{BusinessLegalName: "Seller", BusinessAddress: "Address", BusinessGSTIN: "GST", BusinessState: "Delhi", BusinessStateCode: "07"}}
+	handler := &Handler{cfg: &config.Config{BusinessLegalName: "Seller", BusinessAddress: "Address", BusinessGSTIN: "GST", BusinessState: "Delhi", BusinessStateCode: "07", StoreName: "LucubraElec", StoreURL: "javascript:alert(4)"}}
 	now := time.Now()
 	order := &models.Order{
 		OrderNumber: "ORD-1", InvoiceNumber: "INV-1", InvoiceDate: &now,
 		ShippingAddress: models.Address{Name: `<script>alert(1)</script>`, Line1: `<img src=x onerror=alert(2)>`, City: "Delhi", State: "Delhi", Pincode: "110001", Phone: "9999999999"},
 	}
-	html := handler.renderInvoiceHTML(order, []InvoiceLine{{Description: `<svg onload=alert(3)>`, HSN: "9405", Qty: 1, UnitPrice: 11800, TaxableValue: 10000, GSTRate: 18, GSTAmount: 1800, LineTotal: 11800}}, true)
-	for _, unsafe := range []string{"<script>alert(1)</script>", "<img src=x onerror=alert(2)>", "<svg onload=alert(3)>"} {
+	html := handler.renderInvoiceHTML(order, []InvoiceLine{{Description: `<svg onload=alert(3)>`, ImageURL: `javascript:alert(5)`, HSN: "9405", Qty: 1, UnitPrice: 11800, TaxableValue: 10000, GSTRate: 18, GSTAmount: 1800, LineTotal: 11800}}, true)
+	for _, unsafe := range []string{"<script>alert(1)</script>", "<img src=x onerror=alert(2)>", "<svg onload=alert(3)>", "javascript:alert(4)", "javascript:alert(5)"} {
 		if strings.Contains(html, unsafe) {
 			t.Fatalf("invoice contains unescaped HTML %q", unsafe)
 		}
+	}
+}
+
+func TestInvoiceHTMLIncludesProfessionalLayoutAndProductPhoto(t *testing.T) {
+	handler := &Handler{cfg: &config.Config{BusinessLegalName: "Lucubra Electronics", BusinessAddress: "10 Test Road", BusinessGSTIN: "06AAAAA0000A1Z5", BusinessState: "Haryana", BusinessStateCode: "06", StoreName: "LucubraElec", StoreURL: "https://lucubraelec.example"}}
+	now := time.Now()
+	order := &models.Order{
+		OrderNumber: "ORD-1", InvoiceNumber: "INV-1", InvoiceDate: &now, Subtotal: 11800, Total: 11800, PaymentMethod: "Razorpay",
+		ShippingAddress: models.Address{Name: "Customer", Line1: "1 Market Road", City: "Faridabad", State: "Haryana", Pincode: "121003", Phone: "9999999999", Email: "customer@example.com"},
+	}
+	invoiceHTML := handler.renderInvoiceHTML(order, []InvoiceLine{{Description: "Work Light", SKU: "WL-1", VariantLabel: "Color: Blue", ImageURL: "https://cdn.example.com/work-light.png", HSN: "9405", Qty: 1, UnitPrice: 11800, TaxableValue: 10000, GSTRate: 18, GSTAmount: 1800, LineTotal: 11800}}, true)
+	for _, required := range []string{"TAX INVOICE", "ORIGINAL", "BILLED TO", "SHIP TO", "SUPPLIER", "Print / Save PDF", "https://lucubraelec.example/lucubra-logo.png", "https://cdn.example.com/work-light.png", "Color: Blue", "SKU: WL-1", "One Hundred Eighteen Rupees Only"} {
+		if !strings.Contains(invoiceHTML, required) {
+			t.Fatalf("invoice missing %q", required)
+		}
+	}
+}
+
+func TestAmountInWordsUsesIndianCurrency(t *testing.T) {
+	if got := amountInWords(50858); got != "Five Hundred Eight Rupees and Fifty Eight Paise Only" {
+		t.Fatalf("amount words = %q", got)
+	}
+	if got := amountInWords(12345678900); got != "Twelve Crore Thirty Four Lakh Fifty Six Thousand Seven Hundred Eighty Nine Rupees Only" {
+		t.Fatalf("large amount words = %q", got)
 	}
 }
 
