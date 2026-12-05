@@ -32,6 +32,30 @@ var log = logger.New("ORDER", "MGMT")
 var nonDigits = regexp.MustCompile(`\D`)
 var checkoutPhone = regexp.MustCompile(`^\d{10}$`)
 var checkoutPincode = regexp.MustCompile(`^[1-9]\d{5}$`)
+var adminOrderZone = time.FixedZone("IST", 5*60*60+30*60)
+
+func applyAdminOrderStatusFilter(filter bson.M, status string) {
+	if status == "" {
+		return
+	}
+	if status == "pending_payment" {
+		filter["status"] = "placed"
+		filter["payment_status"] = "pending"
+		return
+	}
+	filter["status"] = status
+}
+
+func adminOrderDateRange(from, to string) bson.M {
+	rangeFilter := bson.M{}
+	if parsed, err := time.ParseInLocation("2006-01-02", from, adminOrderZone); err == nil && from != "" {
+		rangeFilter["$gte"] = parsed.UTC()
+	}
+	if parsed, err := time.ParseInLocation("2006-01-02", to, adminOrderZone); err == nil && to != "" {
+		rangeFilter["$lt"] = parsed.AddDate(0, 0, 1).UTC()
+	}
+	return rangeFilter
+}
 
 // Shipping rules in paise. The charge is based on merchandise value after
 // discounts: ₹89 through ₹999, then 10% above ₹999.
@@ -785,24 +809,11 @@ func (h *Handler) AdminList(c *gin.Context) {
 	defer cancel()
 
 	filter := bson.M{"archived_at": bson.M{"$exists": false}}
-	if status := c.Query("status"); status != "" {
-		filter["status"] = status
-	}
+	applyAdminOrderStatusFilter(filter, c.Query("status"))
 	if ps := c.Query("payment_status"); ps != "" {
 		filter["payment_status"] = ps
 	}
-	createdRange := bson.M{}
-	if from := c.Query("from"); from != "" {
-		if parsed, err := time.Parse("2006-01-02", from); err == nil {
-			createdRange["$gte"] = parsed
-		}
-	}
-	if to := c.Query("to"); to != "" {
-		if parsed, err := time.Parse("2006-01-02", to); err == nil {
-			createdRange["$lt"] = parsed.AddDate(0, 0, 1)
-		}
-	}
-	if len(createdRange) > 0 {
+	if createdRange := adminOrderDateRange(c.Query("from"), c.Query("to")); len(createdRange) > 0 {
 		filter["created_at"] = createdRange
 	}
 	// Server-side search: order number (customer-facing id), internal id,
@@ -836,14 +847,31 @@ func (h *Handler) AdminList(c *gin.Context) {
 	if page < 1 {
 		page = 1
 	}
+	if limit < 1 {
+		limit = 50
+	}
+	if limit > 100 {
+		limit = 100
+	}
 	skip := int64((page - 1) * limit)
 
-	total, _ := h.db.Collection("orders").CountDocuments(ctx, filter)
+	total, err := h.db.Collection("orders").CountDocuments(ctx, filter)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Orders could not be counted"})
+		return
+	}
 	opts := options.Find().SetSort(bson.M{"created_at": -1}).SetSkip(skip).SetLimit(int64(limit))
-	cursor, _ := h.db.Collection("orders").Find(ctx, filter, opts)
+	cursor, err := h.db.Collection("orders").Find(ctx, filter, opts)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Orders could not be loaded"})
+		return
+	}
 	defer cursor.Close(ctx)
 	var orders []models.Order
-	cursor.All(ctx, &orders)
+	if err := cursor.All(ctx, &orders); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Orders could not be loaded"})
+		return
+	}
 	if orders == nil {
 		orders = []models.Order{}
 	}
