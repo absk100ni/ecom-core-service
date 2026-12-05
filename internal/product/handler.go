@@ -274,6 +274,17 @@ func (h *Handler) invalidateProductCache(ctx context.Context) {
 
 // ==================== ADMIN PRODUCT ENDPOINTS ====================
 
+func (h *Handler) activeCategoryExists(ctx context.Context, reference string) bool {
+	if strings.TrimSpace(reference) == "" {
+		return false
+	}
+	count, err := h.db.Collection("categories").CountDocuments(ctx, bson.M{
+		"is_active": true,
+		"$or":       []bson.M{{"_id": reference}, {"slug": reference}},
+	})
+	return err == nil && count > 0
+}
+
 // Create — POST /admin/products
 func (h *Handler) Create(c *gin.Context) {
 	var product models.Product
@@ -366,6 +377,11 @@ func (h *Handler) Create(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	if !h.activeCategoryExists(ctx, product.Category) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Select an active category"})
+		return
+	}
+
 	// Check slug uniqueness
 	count, _ := h.db.Collection("products").CountDocuments(ctx, bson.M{"slug": product.Slug})
 	if count > 0 {
@@ -453,6 +469,18 @@ func (h *Handler) Update(c *gin.Context) {
 			seen[variant.ID] = true
 		}
 	}
+	if name, ok := updates["name"]; ok {
+		if value, valid := name.(string); !valid || strings.TrimSpace(value) == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Product name is required"})
+			return
+		}
+	}
+	if raw, ok := updates["advance_percent"]; ok && raw != nil {
+		if value, valid := raw.(float64); !valid || value < 0 || value > 100 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Advance percentage must be between 0 and 100"})
+			return
+		}
+	}
 	if ca, ok := updates["compare_at_price"]; ok {
 		if v, ok := ca.(float64); ok && v < 0 {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Compare-at price (MRP) cannot be negative"})
@@ -466,6 +494,10 @@ func (h *Handler) Update(c *gin.Context) {
 	var current models.Product
 	if err := h.db.Collection("products").FindOne(ctx, bson.M{"_id": id}).Decode(&current); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Product not found"})
+		return
+	}
+	if category, ok := updates["category"].(string); ok && !h.activeCategoryExists(ctx, category) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Select an active category"})
 		return
 	}
 	newPrice := current.Price
@@ -514,16 +546,36 @@ func (h *Handler) Delete(c *gin.Context) {
 
 // CreateCategory — POST /admin/categories
 func (h *Handler) CreateCategory(c *gin.Context) {
-	var cat models.Category
-	if err := c.ShouldBindJSON(&cat); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Category name required", "details": err.Error()})
+	rawBody, err := c.GetRawData()
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid category data"})
 		return
 	}
+	var cat models.Category
+	if err := json.Unmarshal(rawBody, &cat); err != nil || strings.TrimSpace(cat.Name) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Category name is required"})
+		return
+	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(rawBody, &fields)
+	if _, supplied := fields["is_active"]; !supplied {
+		cat.IsActive = true
+	}
 	cat.ID = uuid.New().String()
+	cat.Name = strings.TrimSpace(cat.Name)
 	if cat.Slug == "" {
 		cat.Slug = slugify(cat.Name)
+	} else {
+		cat.Slug = slugify(cat.Slug)
 	}
-	cat.IsActive = true
+	if cat.Slug == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Category slug is required"})
+		return
+	}
+	if cat.SortOrder < 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Sort order cannot be negative"})
+		return
+	}
 	cat.CreatedAt = time.Now()
 	cat.UpdatedAt = time.Now()
 
@@ -564,7 +616,14 @@ func (h *Handler) CreateCategory(c *gin.Context) {
 		return
 	}
 
-	h.db.Collection("categories").InsertOne(ctx, cat)
+	if _, err := h.db.Collection("categories").InsertOne(ctx, cat); err != nil {
+		if mongo.IsDuplicateKeyError(err) {
+			c.JSON(http.StatusConflict, gin.H{"error": "Category already exists", "code": errcodes.ECatSlugConflict.Code})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Category could not be created"})
+		return
+	}
 	h.invalidateCategoryCache(ctx)
 	c.Set("audit_resource_id", cat.ID)
 	c.JSON(http.StatusCreated, cat)
@@ -585,13 +644,37 @@ func (h *Handler) UpdateCategory(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// If parent_id is being changed, validate hierarchy constraints
-	if newParentID, ok := updates["parent_id"]; ok {
-		var current models.Category
-		if err := h.db.Collection("categories").FindOne(ctx, bson.M{"_id": id}).Decode(&current); err != nil {
-			c.JSON(http.StatusNotFound, gin.H{"error": "Category not found", "code": errcodes.ECatNotFound.Code})
+	var current models.Category
+	if err := h.db.Collection("categories").FindOne(ctx, bson.M{"_id": id}).Decode(&current); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Category not found", "code": errcodes.ECatNotFound.Code})
+		return
+	}
+	delete(updates, "level")
+	delete(updates, "path")
+	delete(updates, "created_at")
+	if rawName, ok := updates["name"]; ok {
+		name, valid := rawName.(string)
+		if !valid || strings.TrimSpace(name) == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Category name is required"})
 			return
 		}
+		updates["name"] = strings.TrimSpace(name)
+	}
+	if rawSlug, ok := updates["slug"]; ok {
+		slug, valid := rawSlug.(string)
+		if !valid || slugify(slug) != current.Slug {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Category slug cannot be changed after creation"})
+			return
+		}
+		delete(updates, "slug")
+	}
+	if rawSort, ok := updates["sort_order"].(float64); ok && rawSort < 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Sort order cannot be negative"})
+		return
+	}
+
+	// If parent_id is being changed, validate hierarchy constraints
+	if newParentID, ok := updates["parent_id"]; ok {
 
 		parentIDStr, _ := newParentID.(string)
 
@@ -652,6 +735,19 @@ func (h *Handler) UpdateCategory(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Category not found", "code": errcodes.ECatNotFound.Code})
 		return
 	}
+	if _, parentChanged := updates["parent_id"]; parentChanged {
+		var moved models.Category
+		readErr := h.db.Collection("categories").FindOne(ctx, bson.M{"_id": id}).Decode(&moved)
+		var rebuildErr error
+		if readErr == nil {
+			rebuildErr = h.rebuildDescendantHierarchy(ctx, moved)
+		}
+		if readErr != nil || rebuildErr != nil {
+			h.invalidateCategoryCache(ctx)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Category moved, but descendants could not be updated. Retry before further category changes."})
+			return
+		}
+	}
 	h.invalidateCategoryCache(ctx)
 	c.JSON(http.StatusOK, gin.H{"message": "Category updated"})
 }
@@ -669,6 +765,24 @@ func (h *Handler) DeleteCategory(c *gin.Context) {
 	})
 	if childCount > 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errcodes.ECatHasChildren.Message, "code": errcodes.ECatHasChildren.Code})
+		return
+	}
+
+	var category models.Category
+	if err := h.db.Collection("categories").FindOne(ctx, bson.M{"_id": id}).Decode(&category); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Category not found", "code": errcodes.ECatNotFound.Code})
+		return
+	}
+	productCount, err := h.db.Collection("products").CountDocuments(ctx, bson.M{
+		"is_active": true,
+		"category":  bson.M{"$in": []string{category.ID, category.Slug}},
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Category usage could not be checked"})
+		return
+	}
+	if productCount > 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "Move or deactivate the products in this category before deleting it"})
 		return
 	}
 
@@ -705,7 +819,10 @@ func (h *Handler) CategoryTree(c *gin.Context) {
 	defer cursor.Close(ctx)
 
 	var cats []models.Category
-	cursor.All(ctx, &cats)
+	if err := cursor.All(ctx, &cats); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to decode categories", "code": errcodes.ECatTreeFailed.Code})
+		return
+	}
 	if cats == nil {
 		cats = []models.Category{}
 	}
@@ -721,14 +838,39 @@ func (h *Handler) CategoryTree(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
+// AdminCategoryTree includes inactive categories so operators can restore them.
+func (h *Handler) AdminCategoryTree(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	opts := options.Find().SetSort(bson.D{{Key: "sort_order", Value: 1}, {Key: "name", Value: 1}})
+	cursor, err := h.db.Collection("categories").Find(ctx, bson.M{}, opts)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Categories could not be loaded"})
+		return
+	}
+	defer cursor.Close(ctx)
+	var categories []models.Category
+	if err := cursor.All(ctx, &categories); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Categories could not be loaded"})
+		return
+	}
+	if categories == nil {
+		categories = []models.Category{}
+	}
+	c.JSON(http.StatusOK, gin.H{"categories": BuildCategoryTree(categories)})
+}
+
 // CategoryTreeNode is the nested response shape for GET /categories/tree.
 type CategoryTreeNode struct {
-	ID       string             `json:"id"`
-	Name     string             `json:"name"`
-	Slug     string             `json:"slug"`
-	Image    string             `json:"image,omitempty"`
-	Level    int                `json:"level"`
-	Children []CategoryTreeNode `json:"children"`
+	ID        string             `json:"id"`
+	Name      string             `json:"name"`
+	Slug      string             `json:"slug"`
+	ParentID  string             `json:"parent_id,omitempty"`
+	Image     string             `json:"image,omitempty"`
+	Level     int                `json:"level"`
+	SortOrder int                `json:"sort_order"`
+	IsActive  bool               `json:"is_active"`
+	Children  []CategoryTreeNode `json:"children"`
 }
 
 // BuildCategoryTree assembles a nested tree from a flat list in one pass (exported for tests).
@@ -739,8 +881,8 @@ func BuildCategoryTree(cats []models.Category) []CategoryTreeNode {
 	// Create nodes
 	for i := range cats {
 		nodeMap[cats[i].ID] = &CategoryTreeNode{
-			ID: cats[i].ID, Name: cats[i].Name, Slug: cats[i].Slug,
-			Image: cats[i].Image, Level: cats[i].Level, Children: []CategoryTreeNode{},
+			ID: cats[i].ID, Name: cats[i].Name, Slug: cats[i].Slug, ParentID: cats[i].ParentID,
+			Image: cats[i].Image, Level: cats[i].Level, SortOrder: cats[i].SortOrder, IsActive: cats[i].IsActive, Children: []CategoryTreeNode{},
 		}
 	}
 
@@ -927,6 +1069,36 @@ func (h *Handler) maxDescendantLevel(ctx context.Context, catID string) int {
 		}
 	}
 	return maxLevel
+}
+
+func (h *Handler) rebuildDescendantHierarchy(ctx context.Context, parent models.Category) error {
+	cursor, err := h.db.Collection("categories").Find(ctx, bson.M{"parent_id": parent.ID})
+	if err != nil {
+		return err
+	}
+	defer cursor.Close(ctx)
+	var children []models.Category
+	if err := cursor.All(ctx, &children); err != nil {
+		return err
+	}
+	for _, child := range children {
+		child.Level = parent.Level + 1
+		if parent.Path == "" {
+			child.Path = parent.ID
+		} else {
+			child.Path = parent.Path + "/" + parent.ID
+		}
+		if child.Level > 3 {
+			return fmt.Errorf("descendant %s would exceed maximum category depth", child.ID)
+		}
+		if _, err := h.db.Collection("categories").UpdateOne(ctx, bson.M{"_id": child.ID}, bson.M{"$set": bson.M{"level": child.Level, "path": child.Path, "updated_at": time.Now()}}); err != nil {
+			return err
+		}
+		if err := h.rebuildDescendantHierarchy(ctx, child); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // CollectDescendantSlugs returns all descendant category slugs (including self) using path prefix match.
@@ -1206,5 +1378,91 @@ func (h *Handler) AdminList(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"products": products, "total": total, "page": page,
 		"limit": limit, "total_pages": totalPages,
+	})
+}
+
+// AdminInventory returns catalog-wide stock KPIs plus a paginated product table.
+func (h *Handler) AdminInventory(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	page, limit := 1, 25
+	if raw := c.Query("page"); raw != "" {
+		fmt.Sscanf(raw, "%d", &page)
+	}
+	if raw := c.Query("limit"); raw != "" {
+		fmt.Sscanf(raw, "%d", &limit)
+	}
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 || limit > 100 {
+		limit = 25
+	}
+	filter := bson.M{}
+	if search := strings.TrimSpace(c.Query("search")); search != "" {
+		filter["$or"] = []bson.M{
+			{"name": bson.M{"$regex": regexp.QuoteMeta(search), "$options": "i"}},
+			{"sku": bson.M{"$regex": regexp.QuoteMeta(search), "$options": "i"}},
+		}
+	}
+	total, err := h.db.Collection("products").CountDocuments(ctx, filter)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Inventory could not be counted"})
+		return
+	}
+	cursor, err := h.db.Collection("products").Find(ctx, filter, options.Find().SetSort(bson.D{{Key: "stock", Value: 1}, {Key: "name", Value: 1}}).SetSkip(int64((page-1)*limit)).SetLimit(int64(limit)))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Inventory could not be loaded"})
+		return
+	}
+	defer cursor.Close(ctx)
+	products := make([]models.Product, 0)
+	if err := cursor.All(ctx, &products); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Inventory could not be loaded"})
+		return
+	}
+	activeFilter := bson.M{"is_active": true}
+	activeProducts, activeErr := h.db.Collection("products").CountDocuments(ctx, activeFilter)
+	lowStock, lowErr := h.db.Collection("products").CountDocuments(ctx, bson.M{"is_active": true, "stock": bson.M{"$gt": 0, "$lte": 20}})
+	outOfStock, outErr := h.db.Collection("products").CountDocuments(ctx, bson.M{"is_active": true, "stock": bson.M{"$lte": 0}})
+	stockCursor, stockErr := h.db.Collection("products").Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$match", Value: activeFilter}},
+		{{Key: "$group", Value: bson.M{"_id": nil, "units": bson.M{"$sum": bson.M{"$ifNull": bson.A{"$stock", 0}}}}}},
+	})
+	if activeErr != nil || lowErr != nil || outErr != nil || stockErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Inventory summary could not be loaded"})
+		return
+	}
+	defer stockCursor.Close(ctx)
+	var stockSummary []struct {
+		Units int64 `bson:"units"`
+	}
+	if err := stockCursor.All(ctx, &stockSummary); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Inventory summary could not be loaded"})
+		return
+	}
+	totalUnits := int64(0)
+	if len(stockSummary) > 0 {
+		totalUnits = stockSummary[0].Units
+	}
+	lowCursor, err := h.db.Collection("products").Find(ctx, bson.M{"is_active": true, "stock": bson.M{"$gt": 0, "$lte": 20}}, options.Find().SetSort(bson.D{{Key: "stock", Value: 1}}).SetLimit(10).SetProjection(bson.M{"name": 1, "stock": 1}))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Low-stock products could not be loaded"})
+		return
+	}
+	defer lowCursor.Close(ctx)
+	lowProducts := make([]models.Product, 0)
+	if err := lowCursor.All(ctx, &lowProducts); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Low-stock products could not be loaded"})
+		return
+	}
+	totalPages := int(total) / limit
+	if int(total)%limit != 0 {
+		totalPages++
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"products": products, "total": total, "page": page, "total_pages": totalPages,
+		"summary":            gin.H{"active_products": activeProducts, "total_units": totalUnits, "low_stock": lowStock, "out_of_stock": outOfStock},
+		"low_stock_products": lowProducts,
 	})
 }

@@ -2,7 +2,10 @@ package admin
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
 
 	"ecom-core-service/internal/config"
@@ -133,13 +136,39 @@ func (h *Handler) ListUsers(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// Decode through the typed model so the API exposes `id` (not the raw `_id`)
-	// and only the fields the model declares. Addresses are omitted from the
-	// listing because the customers table does not need them.
-	opts := options.Find().
-		SetSort(bson.D{{Key: "created_at", Value: -1}}).
-		SetProjection(bson.M{"_id": 1, "phone": 1, "email": 1, "name": 1, "is_admin": 1, "created_at": 1, "updated_at": 1})
-	cursor, err := h.db.Collection("users").Find(ctx, bson.M{}, opts)
+	filter := bson.M{}
+	if query := strings.TrimSpace(c.Query("q")); query != "" {
+		safe := regexp.QuoteMeta(strings.TrimPrefix(query, "#"))
+		filter["$or"] = []bson.M{
+			{"_id": bson.M{"$regex": safe, "$options": "i"}},
+			{"name": bson.M{"$regex": safe, "$options": "i"}},
+			{"email": bson.M{"$regex": safe, "$options": "i"}},
+			{"phone": bson.M{"$regex": safe}},
+		}
+	}
+	page, limit := 1, 25
+	if raw := c.Query("page"); raw != "" {
+		fmt.Sscanf(raw, "%d", &page)
+	}
+	if raw := c.Query("limit"); raw != "" {
+		fmt.Sscanf(raw, "%d", &limit)
+	}
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 || limit > 100 {
+		limit = 25
+	}
+	total, err := h.db.Collection("users").CountDocuments(ctx, filter)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Customers could not be counted", "code": errcodes.EDBQueryFailed.Code})
+		return
+	}
+	// Decode through the typed model so the API exposes `id` (not raw `_id`).
+	opts := options.Find().SetSort(bson.D{{Key: "created_at", Value: -1}}).
+		SetSkip(int64((page - 1) * limit)).SetLimit(int64(limit)).
+		SetProjection(bson.M{"_id": 1, "phone": 1, "email": 1, "name": 1, "created_at": 1, "updated_at": 1})
+	cursor, err := h.db.Collection("users").Find(ctx, filter, opts)
 	if err != nil {
 		log.ErrorWithCode("USERS", errcodes.EDBQueryFailed.Code, "Failed to list users", "err", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to list users", "code": errcodes.EDBQueryFailed.Code})
@@ -153,7 +182,11 @@ func (h *Handler) ListUsers(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to decode users", "code": errcodes.EDBQueryFailed.Code})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"users": users, "total": len(users)})
+	totalPages := int(total) / limit
+	if int(total)%limit != 0 {
+		totalPages++
+	}
+	c.JSON(http.StatusOK, gin.H{"users": users, "total": total, "page": page, "total_pages": totalPages})
 }
 
 // Stats — GET /api/v1/admin/stats (refactored from inline handler)
@@ -161,9 +194,14 @@ func (h *Handler) Stats(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	userCount, _ := h.db.Collection("users").CountDocuments(ctx, bson.M{})
-	orderCount, _ := h.db.Collection("orders").CountDocuments(ctx, bson.M{})
-	productCount, _ := h.db.Collection("products").CountDocuments(ctx, bson.M{"is_active": true})
+	userCount, userErr := h.db.Collection("users").CountDocuments(ctx, bson.M{})
+	orderCount, orderErr := h.db.Collection("orders").CountDocuments(ctx, bson.M{"archived_at": bson.M{"$exists": false}})
+	productCount, productErr := h.db.Collection("products").CountDocuments(ctx, bson.M{"is_active": true})
+	if userErr != nil || orderErr != nil || productErr != nil {
+		log.Error("STATS", "Count query failed", "users_err", userErr, "orders_err", orderErr, "products_err", productErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Dashboard totals could not be loaded"})
+		return
+	}
 
 	totalRevenue := 0
 	grossCollected := bson.M{"$cond": bson.A{
@@ -187,17 +225,23 @@ func (h *Handler) Stats(c *gin.Context) {
 		{{Key: "$project", Value: bson.M{"collected": netCollected}}},
 		{{Key: "$group", Value: bson.M{"_id": nil, "total": bson.M{"$sum": "$collected"}}}},
 	})
-	if err == nil {
-		var res []struct {
-			Total int64 `bson:"total"`
-		}
-		if err := revCursor.All(ctx, &res); err != nil {
-			log.Warn("STATS", "Revenue cursor decode failed", "err", err)
-		}
+	if err != nil {
+		log.Error("STATS", "Revenue aggregation failed", "err", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Dashboard revenue could not be loaded"})
+		return
+	}
+	var res []struct {
+		Total int64 `bson:"total"`
+	}
+	if err := revCursor.All(ctx, &res); err != nil {
 		revCursor.Close(ctx)
-		if len(res) > 0 {
-			totalRevenue = int(res[0].Total)
-		}
+		log.Error("STATS", "Revenue cursor decode failed", "err", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Dashboard revenue could not be loaded"})
+		return
+	}
+	revCursor.Close(ctx)
+	if len(res) > 0 {
+		totalRevenue = int(res[0].Total)
 	}
 
 	c.JSON(http.StatusOK, gin.H{

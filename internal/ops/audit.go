@@ -128,7 +128,11 @@ func (s *Service) ListAudit(c *gin.Context) {
 	if value := c.Query("request_id"); value != "" {
 		filter["request_id"] = value
 	}
-	total, _ := s.db.Collection("admin_audit_events").CountDocuments(ctx, filter)
+	total, err := s.db.Collection("admin_audit_events").CountDocuments(ctx, filter)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to count audit events"})
+		return
+	}
 	cursor, err := s.db.Collection("admin_audit_events").Find(ctx, filter, options.Find().SetSort(bson.D{{Key: "timestamp", Value: -1}}).SetSkip(int64((page-1)*limit)).SetLimit(int64(limit)))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to list audit events"})
@@ -140,5 +144,9 @@ func (s *Service) ListAudit(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to decode audit events"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"audit_events": items, "total": total, "page": page, "limit": limit})
+	totalPages := int(total) / limit
+	if int(total)%limit != 0 {
+		totalPages++
+	}
+	c.JSON(http.StatusOK, gin.H{"audit_events": items, "total": total, "page": page, "limit": limit, "total_pages": totalPages})
 }

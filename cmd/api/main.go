@@ -336,6 +336,7 @@ func main() {
 		adminGroup.GET("/ops/audit", opsService.ListAudit)
 
 		adminGroup.GET("/products", productH.AdminList)
+		adminGroup.GET("/inventory", productH.AdminInventory)
 		adminGroup.POST("/products", productH.Create)
 		adminGroup.PUT("/products/:id", productH.Update)
 		adminGroup.DELETE("/products/:id", productH.Delete)
@@ -343,6 +344,7 @@ func main() {
 		adminGroup.GET("/products/export-csv", productH.ExportCSV)
 
 		adminGroup.POST("/categories", productH.CreateCategory)
+		adminGroup.GET("/categories/tree", productH.AdminCategoryTree)
 		adminGroup.PUT("/categories/:id", productH.UpdateCategory)
 		adminGroup.DELETE("/categories/:id", productH.DeleteCategory)
 
@@ -438,6 +440,7 @@ func ensureIndexes(db *mongo.Database) {
 			SetName("phone_unique_nonempty").
 			SetPartialFilterExpression(bson.M{"phone": bson.M{"$gt": ""}})}},
 		{"users", mongo.IndexModel{Keys: bson.D{{Key: "email", Value: 1}}, Options: options.Index().SetSparse(true)}},
+		{"users", mongo.IndexModel{Keys: bson.D{{Key: "created_at", Value: -1}}}},
 		{"products", mongo.IndexModel{Keys: bson.D{{Key: "slug", Value: 1}}, Options: options.Index().SetUnique(true)}},
 		{"products", mongo.IndexModel{Keys: bson.D{{Key: "category", Value: 1}}}},
 		{"products", mongo.IndexModel{Keys: bson.D{{Key: "is_active", Value: 1}, {Key: "created_at", Value: -1}}}},
@@ -454,6 +457,7 @@ func ensureIndexes(db *mongo.Database) {
 		{"categories", mongo.IndexModel{Keys: bson.D{{Key: "path", Value: 1}}}},
 		{"categories", mongo.IndexModel{Keys: bson.D{{Key: "is_active", Value: 1}, {Key: "sort_order", Value: 1}}}},
 		{"products", mongo.IndexModel{Keys: bson.D{{Key: "name", Value: 1}}}},
+		{"products", mongo.IndexModel{Keys: bson.D{{Key: "stock", Value: 1}, {Key: "name", Value: 1}}}},
 		{"carts", mongo.IndexModel{Keys: bson.D{{Key: "user_id", Value: 1}}, Options: options.Index().SetUnique(true)}},
 		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "user_id", Value: 1}, {Key: "created_at", Value: -1}}}},
 		{"orders", mongo.IndexModel{Keys: bson.D{{Key: "order_number", Value: 1}}, Options: options.Index().SetUnique(true)}},
@@ -466,6 +470,7 @@ func ensureIndexes(db *mongo.Database) {
 		{"coupons", mongo.IndexModel{Keys: bson.D{{Key: "code", Value: 1}}, Options: options.Index().SetUnique(true)}},
 		{"wishlists", mongo.IndexModel{Keys: bson.D{{Key: "user_id", Value: 1}}, Options: options.Index().SetUnique(true)}},
 		{"reviews", mongo.IndexModel{Keys: bson.D{{Key: "product_id", Value: 1}, {Key: "created_at", Value: -1}}}},
+		{"reviews", mongo.IndexModel{Keys: bson.D{{Key: "is_approved", Value: 1}, {Key: "created_at", Value: -1}}}},
 		{"reviews", mongo.IndexModel{Keys: bson.D{{Key: "user_id", Value: 1}}}},
 		{"reviews", mongo.IndexModel{Keys: bson.D{{Key: "product_id", Value: 1}, {Key: "user_id", Value: 1}}, Options: options.Index().SetUnique(true)}},
 		{"otps", mongo.IndexModel{Keys: bson.D{{Key: "phone", Value: 1}}}},
@@ -552,6 +557,19 @@ func ensureCriticalIndexes(db *mongo.Database) error {
 }
 
 // ==================== REVENUE ANALYTICS ====================
+var analyticsZone = time.FixedZone("IST", 5*60*60+30*60)
+
+func analyticsWindow(now time.Time, days int) (time.Time, time.Time) {
+	if days < 1 {
+		days = 30
+	}
+	localNow := now.In(analyticsZone)
+	localToday := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, analyticsZone)
+	start := localToday.AddDate(0, 0, -(days - 1))
+	end := localToday.AddDate(0, 0, 1)
+	return start.UTC(), end.UTC()
+}
+
 func revenueAnalytics(db *mongo.Database) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -566,7 +584,7 @@ func revenueAnalytics(db *mongo.Database) gin.HandlerFunc {
 		case "90d":
 			days = 90
 		}
-		thirtyDaysAgo := time.Now().AddDate(0, 0, -days)
+		periodStart, periodEnd := analyticsWindow(time.Now(), days)
 
 		grossCollected := bson.M{"$cond": bson.A{
 			bson.M{"$eq": bson.A{"$payment_plan", "partial"}},
@@ -586,15 +604,21 @@ func revenueAnalytics(db *mongo.Database) gin.HandlerFunc {
 		}}
 		paidStatuses := bson.M{"$in": []string{"paid", "refund_pending", "refunded"}}
 		pipeline := mongo.Pipeline{
+			{{Key: "$match", Value: bson.M{"created_at": bson.M{"$gte": periodStart, "$lt": periodEnd}}}},
 			{{Key: "$set", Value: bson.M{"collected_amount": collectedAmount}}},
 			{{Key: "$facet", Value: bson.M{
 				"paid_summary": []bson.M{
 					{"$match": bson.M{"payment_status": paidStatuses}},
-					{"$group": bson.M{"_id": nil, "revenue": bson.M{"$sum": "$collected_amount"}, "orders": bson.M{"$sum": 1}, "items": bson.M{"$sum": bson.M{"$size": bson.M{"$ifNull": bson.A{"$items", bson.A{}}}}}}},
+					{"$group": bson.M{
+						"_id": nil, "revenue": bson.M{"$sum": "$collected_amount"}, "orders": bson.M{"$sum": 1},
+						"items": bson.M{"$sum": bson.M{"$sum": bson.M{
+							"$map": bson.M{"input": bson.M{"$ifNull": bson.A{"$items", bson.A{}}}, "as": "item", "in": bson.M{"$ifNull": bson.A{"$$item.quantity", 1}}},
+						}}},
+					}},
 				},
 				"daily": []bson.M{
-					{"$match": bson.M{"payment_status": paidStatuses, "created_at": bson.M{"$gte": thirtyDaysAgo}}},
-					{"$group": bson.M{"_id": bson.M{"$dateToString": bson.M{"format": "%Y-%m-%d", "date": "$created_at"}}, "revenue": bson.M{"$sum": "$collected_amount"}, "orders": bson.M{"$sum": 1}}},
+					{"$match": bson.M{"payment_status": paidStatuses}},
+					{"$group": bson.M{"_id": bson.M{"$dateToString": bson.M{"format": "%Y-%m-%d", "date": "$created_at", "timezone": "+05:30"}}, "revenue": bson.M{"$sum": "$collected_amount"}, "orders": bson.M{"$sum": 1}}},
 				},
 				"status_breakdown": []bson.M{
 					{"$group": bson.M{"_id": "$status", "count": bson.M{"$sum": 1}}},
@@ -666,9 +690,10 @@ func revenueAnalytics(db *mongo.Database) gin.HandlerFunc {
 		for _, d := range f.Daily {
 			revByDay[d.Day] = dayRevenue{Date: d.Day, Revenue: int(d.Revenue), Orders: d.Orders}
 		}
-		dailyArr := make([]dayRevenue, 0)
-		for d := thirtyDaysAgo; d.Before(time.Now().AddDate(0, 0, 1)); d = d.AddDate(0, 0, 1) {
-			day := d.Format("2006-01-02")
+		dailyArr := make([]dayRevenue, 0, days)
+		firstDay := periodStart.In(analyticsZone)
+		for offset := 0; offset < days; offset++ {
+			day := firstDay.AddDate(0, 0, offset).Format("2006-01-02")
 			entry, ok := revByDay[day]
 			if !ok {
 				entry = dayRevenue{Date: day}
