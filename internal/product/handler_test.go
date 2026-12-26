@@ -1,10 +1,17 @@
 package product
 
 import (
+	"context"
+	"os"
 	"regexp"
 	"testing"
 
 	"ecom-core-service/internal/models"
+
+	"github.com/google/uuid"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 func TestComputeLevel(t *testing.T) {
@@ -140,6 +147,53 @@ func TestBuildCategoryTree(t *testing.T) {
 	// Clothing has no children
 	if len(tree[1].Children) != 0 {
 		t.Errorf("Clothing should have 0 children, got %d", len(tree[1].Children))
+	}
+}
+
+func productTestDB(t *testing.T) *mongo.Database {
+	uri := os.Getenv("OPS_TEST_MONGO_URI")
+	if uri == "" {
+		t.Skip("set OPS_TEST_MONGO_URI for Mongo-backed product tests")
+	}
+	client, err := mongo.Connect(context.Background(), options.Client().ApplyURI(uri))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := client.Database("product_test_" + uuid.NewString())
+	t.Cleanup(func() { _ = db.Drop(context.Background()); _ = client.Disconnect(context.Background()) })
+	return db
+}
+
+func TestActiveCategoryValidationAndDescendantRebuild(t *testing.T) {
+	db := productTestDB(t)
+	ctx := context.Background()
+	categories := []interface{}{
+		models.Category{ID: "root-a", Name: "Root A", Slug: "root-a", Level: 1, IsActive: true},
+		models.Category{ID: "root-b", Name: "Root B", Slug: "root-b", Level: 1, IsActive: true},
+		models.Category{ID: "child", Name: "Child", Slug: "child", ParentID: "root-a", Path: "root-a", Level: 2, IsActive: true},
+		models.Category{ID: "grandchild", Name: "Grandchild", Slug: "grandchild", ParentID: "child", Path: "root-a/child", Level: 3, IsActive: true},
+		models.Category{ID: "inactive", Name: "Inactive", Slug: "inactive", Level: 1, IsActive: false},
+	}
+	if _, err := db.Collection("categories").InsertMany(ctx, categories); err != nil {
+		t.Fatal(err)
+	}
+	handler := NewHandler(db, nil)
+	if !handler.activeCategoryExists(ctx, "root-a") || !handler.activeCategoryExists(ctx, "root-b") || handler.activeCategoryExists(ctx, "inactive") || handler.activeCategoryExists(ctx, "missing") {
+		t.Fatal("active category validation returned an incorrect result")
+	}
+	moved := models.Category{ID: "child", ParentID: "root-b", Path: "root-b", Level: 2}
+	if _, err := db.Collection("categories").UpdateOne(ctx, bson.M{"_id": moved.ID}, bson.M{"$set": bson.M{"parent_id": moved.ParentID, "path": moved.Path, "level": moved.Level}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := handler.rebuildDescendantHierarchy(ctx, moved); err != nil {
+		t.Fatal(err)
+	}
+	var grandchild models.Category
+	if err := db.Collection("categories").FindOne(ctx, bson.M{"_id": "grandchild"}).Decode(&grandchild); err != nil {
+		t.Fatal(err)
+	}
+	if grandchild.Level != 3 || grandchild.Path != "root-b/child" {
+		t.Fatalf("descendant hierarchy not rebuilt: %+v", grandchild)
 	}
 }
 

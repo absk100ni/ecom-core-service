@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"ecom-core-service/internal/models"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 // ==================== P0-4: State Machine Tests ====================
@@ -100,6 +102,37 @@ func TestFormatAllowedStates(t *testing.T) {
 }
 
 // ==================== P0-1: Order Expiry Tests ====================
+
+func TestAdminPendingPaymentFilterMapsToRealOrderFields(t *testing.T) {
+	filter := bson.M{}
+	applyAdminOrderStatusFilter(filter, "pending_payment")
+	if filter["status"] != "placed" || filter["payment_status"] != "pending" {
+		t.Fatalf("pending-payment filter = %#v", filter)
+	}
+	filter = bson.M{}
+	applyAdminOrderStatusFilter(filter, "confirmed")
+	if filter["status"] != "confirmed" {
+		t.Fatalf("confirmed filter = %#v", filter)
+	}
+}
+
+func TestAdminDateRangeUsesISTBusinessDays(t *testing.T) {
+	rangeFilter := adminOrderDateRange("2026-12-05", "2026-12-05")
+	from, ok := rangeFilter["$gte"].(time.Time)
+	if !ok {
+		t.Fatalf("missing from date: %#v", rangeFilter)
+	}
+	to, ok := rangeFilter["$lt"].(time.Time)
+	if !ok {
+		t.Fatalf("missing to date: %#v", rangeFilter)
+	}
+	if want := time.Date(2026, 12, 4, 18, 30, 0, 0, time.UTC); !from.Equal(want) {
+		t.Fatalf("from = %s, want %s", from, want)
+	}
+	if want := time.Date(2026, 12, 5, 18, 30, 0, 0, time.UTC); !to.Equal(want) {
+		t.Fatalf("to = %s, want %s", to, want)
+	}
+}
 
 func TestIsOrderExpired(t *testing.T) {
 	tests := []struct {

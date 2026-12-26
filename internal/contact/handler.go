@@ -2,6 +2,7 @@ package contact
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"regexp"
 	"time"
@@ -116,7 +117,25 @@ func (h *Handler) AdminList(c *gin.Context) {
 		filter["status"] = status
 	}
 
-	opts := options.Find().SetSort(bson.D{{Key: "created_at", Value: -1}}).SetLimit(100)
+	page, limit := 1, 25
+	if raw := c.Query("page"); raw != "" {
+		fmt.Sscanf(raw, "%d", &page)
+	}
+	if raw := c.Query("limit"); raw != "" {
+		fmt.Sscanf(raw, "%d", &limit)
+	}
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 || limit > 100 {
+		limit = 25
+	}
+	total, err := h.db.Collection("contact_messages").CountDocuments(ctx, filter)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to count messages", "code": errcodes.ECtcListFailed.Code})
+		return
+	}
+	opts := options.Find().SetSort(bson.D{{Key: "created_at", Value: -1}}).SetSkip(int64((page - 1) * limit)).SetLimit(int64(limit))
 	cursor, err := h.db.Collection("contact_messages").Find(ctx, filter, opts)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to list messages", "code": errcodes.ECtcListFailed.Code})
@@ -129,7 +148,11 @@ func (h *Handler) AdminList(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to decode messages", "code": errcodes.ECtcListFailed.Code})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"contact_messages": results, "total": len(results)})
+	totalPages := int(total) / limit
+	if int(total)%limit != 0 {
+		totalPages++
+	}
+	c.JSON(http.StatusOK, gin.H{"contact_messages": results, "total": total, "page": page, "total_pages": totalPages})
 }
 
 // AdminUpdate handles PUT /api/v1/admin/contact-messages/:id

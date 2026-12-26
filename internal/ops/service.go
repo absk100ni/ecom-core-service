@@ -102,16 +102,21 @@ func (s *Service) Status(c *gin.Context) {
 		{{Key: "$match", Value: bson.M{"active": true}}},
 		{{Key: "$group", Value: bson.M{"_id": "$severity", "count": bson.M{"$sum": 1}}}},
 	})
-	if err == nil {
-		defer cursor.Close(ctx)
-		var rows []struct {
-			Severity string `bson:"_id"`
-			Count    int    `bson:"count"`
-		}
-		_ = cursor.All(ctx, &rows)
-		for _, row := range rows {
-			counts[row.Severity] = row.Count
-		}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Operational status could not be loaded"})
+		return
+	}
+	defer cursor.Close(ctx)
+	var rows []struct {
+		Severity string `bson:"_id"`
+		Count    int    `bson:"count"`
+	}
+	if err := cursor.All(ctx, &rows); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Operational status could not be loaded"})
+		return
+	}
+	for _, row := range rows {
+		counts[row.Severity] = row.Count
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"service": "ecom-core-service", "environment": s.cfg.Environment,
@@ -137,7 +142,11 @@ func (s *Service) ListAnomalies(c *gin.Context) {
 	if value := c.Query("resource_id"); value != "" {
 		filter["resource_id"] = value
 	}
-	total, _ := s.db.Collection("ops_anomalies").CountDocuments(ctx, filter)
+	total, err := s.db.Collection("ops_anomalies").CountDocuments(ctx, filter)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to count operational anomalies"})
+		return
+	}
 	cursor, err := s.db.Collection("ops_anomalies").Find(ctx, filter, options.Find().SetSort(bson.D{{Key: "last_seen", Value: -1}}).SetSkip(int64((page-1)*limit)).SetLimit(int64(limit)))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to list operational anomalies"})
@@ -149,7 +158,11 @@ func (s *Service) ListAnomalies(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to decode operational anomalies"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"anomalies": items, "total": total, "page": page, "limit": limit})
+	totalPages := int(total) / limit
+	if int(total)%limit != 0 {
+		totalPages++
+	}
+	c.JSON(http.StatusOK, gin.H{"anomalies": items, "total": total, "page": page, "limit": limit, "total_pages": totalPages})
 }
 
 func boundedPagination(c *gin.Context) (int, int) {

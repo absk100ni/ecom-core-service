@@ -32,6 +32,30 @@ var log = logger.New("ORDER", "MGMT")
 var nonDigits = regexp.MustCompile(`\D`)
 var checkoutPhone = regexp.MustCompile(`^\d{10}$`)
 var checkoutPincode = regexp.MustCompile(`^[1-9]\d{5}$`)
+var adminOrderZone = time.FixedZone("IST", 5*60*60+30*60)
+
+func applyAdminOrderStatusFilter(filter bson.M, status string) {
+	if status == "" {
+		return
+	}
+	if status == "pending_payment" {
+		filter["status"] = "placed"
+		filter["payment_status"] = "pending"
+		return
+	}
+	filter["status"] = status
+}
+
+func adminOrderDateRange(from, to string) bson.M {
+	rangeFilter := bson.M{}
+	if parsed, err := time.ParseInLocation("2006-01-02", from, adminOrderZone); err == nil && from != "" {
+		rangeFilter["$gte"] = parsed.UTC()
+	}
+	if parsed, err := time.ParseInLocation("2006-01-02", to, adminOrderZone); err == nil && to != "" {
+		rangeFilter["$lt"] = parsed.AddDate(0, 0, 1).UTC()
+	}
+	return rangeFilter
+}
 
 // Shipping rules in paise. The charge is based on merchandise value after
 // discounts: ₹89 through ₹999, then 10% above ₹999.
@@ -78,18 +102,23 @@ type serviceabilityChecker interface {
 	IsServiceable(ctx context.Context, order *models.Order) (bool, error)
 }
 
+type shipmentCancellationVerifier interface {
+	VerifyCancellation(ctx context.Context, order *models.Order) (bool, error)
+}
+
 type creditNoteIssuer interface {
 	IssueCreditNote(ctx context.Context, order *models.Order, refundID string, amount int) error
 }
 
 type Handler struct {
-	db            *mongo.Database
-	cfg           *config.Config
-	useTxn        bool // true when the Mongo deployment supports multi-document transactions (replica set)
-	notifier      *notify.Notifier
-	shipping      serviceabilityChecker
-	creditNotes   creditNoteIssuer
-	refundPayment func(paymentID string, amount int) (string, error) // test hook; nil uses configured provider
+	db                   *mongo.Database
+	cfg                  *config.Config
+	useTxn               bool // true when the Mongo deployment supports multi-document transactions (replica set)
+	notifier             *notify.Notifier
+	shipping             serviceabilityChecker
+	cancellationVerifier shipmentCancellationVerifier
+	creditNotes          creditNoteIssuer
+	refundPayment        func(paymentID string, amount int) (string, error) // test hook; nil uses configured provider
 }
 
 func NewHandler(db *mongo.Database, cfg *config.Config) *Handler {
@@ -104,6 +133,11 @@ func (h *Handler) WithNotifier(n *notify.Notifier) *Handler { h.notifier = n; re
 // WithServiceabilityChecker makes the courier provider authoritative at checkout.
 func (h *Handler) WithServiceabilityChecker(checker serviceabilityChecker) *Handler {
 	h.shipping = checker
+	return h
+}
+
+func (h *Handler) WithCancellationVerifier(verifier shipmentCancellationVerifier) *Handler {
+	h.cancellationVerifier = verifier
 	return h
 }
 
@@ -386,6 +420,7 @@ func (h *Handler) buildOrder(ctx context.Context, userID string, cartItems []mod
 		couponErr := h.db.Collection("coupons").FindOneAndUpdate(ctx,
 			bson.M{
 				"code": couponCode, "is_active": true,
+				"deleted_at": bson.M{"$exists": false},
 				"min_order":  bson.M{"$lte": subtotal},
 				"expires_at": bson.M{"$gt": time.Now()},
 				"$expr":      bson.M{"$lt": []interface{}{"$used_count", "$usage_limit"}},
@@ -774,24 +809,11 @@ func (h *Handler) AdminList(c *gin.Context) {
 	defer cancel()
 
 	filter := bson.M{"archived_at": bson.M{"$exists": false}}
-	if status := c.Query("status"); status != "" {
-		filter["status"] = status
-	}
+	applyAdminOrderStatusFilter(filter, c.Query("status"))
 	if ps := c.Query("payment_status"); ps != "" {
 		filter["payment_status"] = ps
 	}
-	createdRange := bson.M{}
-	if from := c.Query("from"); from != "" {
-		if parsed, err := time.Parse("2006-01-02", from); err == nil {
-			createdRange["$gte"] = parsed
-		}
-	}
-	if to := c.Query("to"); to != "" {
-		if parsed, err := time.Parse("2006-01-02", to); err == nil {
-			createdRange["$lt"] = parsed.AddDate(0, 0, 1)
-		}
-	}
-	if len(createdRange) > 0 {
+	if createdRange := adminOrderDateRange(c.Query("from"), c.Query("to")); len(createdRange) > 0 {
 		filter["created_at"] = createdRange
 	}
 	// Server-side search: order number (customer-facing id), internal id,
@@ -825,14 +847,31 @@ func (h *Handler) AdminList(c *gin.Context) {
 	if page < 1 {
 		page = 1
 	}
+	if limit < 1 {
+		limit = 50
+	}
+	if limit > 100 {
+		limit = 100
+	}
 	skip := int64((page - 1) * limit)
 
-	total, _ := h.db.Collection("orders").CountDocuments(ctx, filter)
+	total, err := h.db.Collection("orders").CountDocuments(ctx, filter)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Orders could not be counted"})
+		return
+	}
 	opts := options.Find().SetSort(bson.M{"created_at": -1}).SetSkip(skip).SetLimit(int64(limit))
-	cursor, _ := h.db.Collection("orders").Find(ctx, filter, opts)
+	cursor, err := h.db.Collection("orders").Find(ctx, filter, opts)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Orders could not be loaded"})
+		return
+	}
 	defer cursor.Close(ctx)
 	var orders []models.Order
-	cursor.All(ctx, &orders)
+	if err := cursor.All(ctx, &orders); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Orders could not be loaded"})
+		return
+	}
 	if orders == nil {
 		orders = []models.Order{}
 	}
@@ -890,13 +929,28 @@ func (h *Handler) UpdateStatus(c *gin.Context) {
 		return
 	}
 	if req.Status == "cancelled" && !providerCancellationResolved(&order) {
-		h.recordShipmentCancellationBlock(ctx, &order)
-		c.JSON(http.StatusConflict, gin.H{
-			"error":             "Cancel this order in Shipmozo first. Retry after provider cancellation is confirmed.",
-			"code":              errcodes.EOrdCancelFailed.Code,
-			"shipmozo_order_id": order.ShipmozoOrderID,
-		})
-		return
+		if h.cancellationVerifier != nil {
+			resolved, verifyErr := h.cancellationVerifier.VerifyCancellation(ctx, &order)
+			if verifyErr != nil {
+				c.JSON(http.StatusBadGateway, gin.H{
+					"error": "Shipmozo cancellation could not be verified. Please try again shortly.",
+					"code":  errcodes.EOrdCancelFailed.Code,
+				})
+				return
+			}
+			if resolved {
+				order.ShipmozoPushStatus = "cancelled"
+			}
+		}
+		if !providerCancellationResolved(&order) {
+			h.recordShipmentCancellationBlock(ctx, &order)
+			c.JSON(http.StatusConflict, gin.H{
+				"error":             "Cancel this order in Shipmozo first, then try again here.",
+				"code":              errcodes.EOrdCancelFailed.Code,
+				"shipmozo_order_id": order.ShipmozoOrderID,
+			})
+			return
+		}
 	}
 
 	now := time.Now()

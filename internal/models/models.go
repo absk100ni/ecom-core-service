@@ -235,7 +235,6 @@ type Shipment struct {
 	EstDelivery          string          `json:"est_delivery,omitempty" bson:"est_delivery,omitempty"`
 	ProviderStatus       string          `json:"provider_status,omitempty" bson:"provider_status,omitempty"`
 	LastTrackingPollAt   *time.Time      `json:"last_tracking_poll_at,omitempty" bson:"last_tracking_poll_at,omitempty"`
-	NextTrackingPollAt   time.Time       `json:"next_tracking_poll_at,omitempty" bson:"next_tracking_poll_at,omitempty"`
 	TrackingPollFailures int             `json:"tracking_poll_failures" bson:"tracking_poll_failures"`
 	TrackingTerminal     bool            `json:"tracking_terminal" bson:"tracking_terminal"`
 	TrackingLeaseUntil   time.Time       `json:"-" bson:"tracking_lease_until,omitempty"`
@@ -277,19 +276,20 @@ type InventoryItem struct {
 
 // ==================== COUPON ====================
 type Coupon struct {
-	ID          string    `json:"id" bson:"_id,omitempty"`
-	Code        string    `json:"code" bson:"code" binding:"required"`
-	Type        string    `json:"type" bson:"type" binding:"required"` // percentage, fixed
-	Value       int       `json:"value" bson:"value" binding:"required,gt=0"`
-	MinOrder    int       `json:"min_order" bson:"min_order"`
-	MaxDiscount int       `json:"max_discount,omitempty" bson:"max_discount,omitempty"`
-	UsageLimit  int       `json:"usage_limit" bson:"usage_limit"`
-	UsedCount   int       `json:"used_count" bson:"used_count"`
-	IsActive    bool      `json:"is_active" bson:"is_active"`
-	Description string    `json:"description,omitempty" bson:"description,omitempty"`
-	ExpiresAt   time.Time `json:"expires_at" bson:"expires_at"`
-	CreatedAt   time.Time `json:"created_at" bson:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at" bson:"updated_at"`
+	ID          string     `json:"id" bson:"_id,omitempty"`
+	Code        string     `json:"code" bson:"code" binding:"required"`
+	Type        string     `json:"type" bson:"type" binding:"required"` // percentage, fixed
+	Value       int        `json:"value" bson:"value" binding:"required,gt=0"`
+	MinOrder    int        `json:"min_order" bson:"min_order"`
+	MaxDiscount int        `json:"max_discount,omitempty" bson:"max_discount,omitempty"`
+	UsageLimit  int        `json:"usage_limit" bson:"usage_limit"`
+	UsedCount   int        `json:"used_count" bson:"used_count"`
+	IsActive    bool       `json:"is_active" bson:"is_active"`
+	Description string     `json:"description,omitempty" bson:"description,omitempty"`
+	ExpiresAt   time.Time  `json:"expires_at" bson:"expires_at"`
+	DeletedAt   *time.Time `json:"deleted_at,omitempty" bson:"deleted_at,omitempty"`
+	CreatedAt   time.Time  `json:"created_at" bson:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at" bson:"updated_at"`
 }
 
 // ==================== WISHLIST ====================

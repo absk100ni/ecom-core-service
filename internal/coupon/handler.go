@@ -148,6 +148,10 @@ func (h *Handler) Create(c *gin.Context) {
 	}
 
 	if _, err := h.db.Collection("coupons").InsertOne(ctx, coupon); err != nil {
+		if mongo.IsDuplicateKeyError(err) {
+			c.JSON(http.StatusConflict, gin.H{"error": "Coupon code already exists"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create coupon"})
 		return
 	}
@@ -160,7 +164,7 @@ func (h *Handler) List(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	filter := bson.M{}
+	filter := bson.M{"deleted_at": bson.M{"$exists": false}}
 	if c.Query("active") == "true" {
 		filter["is_active"] = true
 	}
@@ -177,7 +181,10 @@ func (h *Handler) List(c *gin.Context) {
 	defer cursor.Close(ctx)
 
 	var coupons []models.Coupon
-	cursor.All(ctx, &coupons)
+	if err := cursor.All(ctx, &coupons); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch coupons"})
+		return
+	}
 	if coupons == nil {
 		coupons = []models.Coupon{}
 	}
@@ -190,7 +197,7 @@ func (h *Handler) Get(c *gin.Context) {
 	defer cancel()
 
 	var coupon models.Coupon
-	err := h.db.Collection("coupons").FindOne(ctx, bson.M{"_id": c.Param("id")}).Decode(&coupon)
+	err := h.db.Collection("coupons").FindOne(ctx, bson.M{"_id": c.Param("id"), "deleted_at": bson.M{"$exists": false}}).Decode(&coupon)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Coupon not found"})
 		return
@@ -210,7 +217,7 @@ func (h *Handler) Update(c *gin.Context) {
 	defer cancel()
 
 	var current models.Coupon
-	if err := h.db.Collection("coupons").FindOne(ctx, bson.M{"_id": c.Param("id")}).Decode(&current); err != nil {
+	if err := h.db.Collection("coupons").FindOne(ctx, bson.M{"_id": c.Param("id"), "deleted_at": bson.M{"$exists": false}}).Decode(&current); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Coupon not found"})
 		return
 	}
@@ -296,7 +303,7 @@ func (h *Handler) Update(c *gin.Context) {
 		return
 	}
 
-	result, err := h.db.Collection("coupons").UpdateOne(ctx, bson.M{"_id": current.ID}, bson.M{"$set": updates})
+	result, err := h.db.Collection("coupons").UpdateOne(ctx, bson.M{"_id": current.ID, "deleted_at": bson.M{"$exists": false}}, bson.M{"$set": updates})
 	if err != nil || result.MatchedCount == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Coupon not found"})
 		return
@@ -304,18 +311,21 @@ func (h *Handler) Update(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "Coupon updated"})
 }
 
-// Delete — DELETE /admin/coupons/:id (soft)
+// Delete — DELETE /admin/coupons/:id (soft archive, hidden from admin lists)
 func (h *Handler) Delete(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	_, err := h.db.Collection("coupons").UpdateOne(ctx, bson.M{"_id": c.Param("id")},
-		bson.M{"$set": bson.M{"is_active": false, "updated_at": time.Now()}})
-	if err != nil {
+	now := time.Now()
+	result, err := h.db.Collection("coupons").UpdateOne(ctx,
+		bson.M{"_id": c.Param("id"), "deleted_at": bson.M{"$exists": false}},
+		bson.M{"$set": bson.M{"is_active": false, "deleted_at": now, "updated_at": now}},
+	)
+	if err != nil || result.MatchedCount == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Coupon not found"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"message": "Coupon deactivated"})
+	c.JSON(http.StatusOK, gin.H{"message": "Coupon deleted"})
 }
 
 // Validate — POST /coupons/validate (customer-facing)
@@ -334,7 +344,7 @@ func (h *Handler) Validate(c *gin.Context) {
 
 	var coupon models.Coupon
 	code := strings.ToUpper(strings.TrimSpace(req.Code))
-	err := h.db.Collection("coupons").FindOne(ctx, bson.M{"code": code, "is_active": true}).Decode(&coupon)
+	err := h.db.Collection("coupons").FindOne(ctx, bson.M{"code": code, "is_active": true, "deleted_at": bson.M{"$exists": false}}).Decode(&coupon)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Invalid coupon code"})
 		return

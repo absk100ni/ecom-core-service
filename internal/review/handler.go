@@ -227,27 +227,92 @@ func (h *Handler) AdminList(c *gin.Context) {
 		filter["product_id"] = pid
 	}
 
-	cursor, _ := h.db.Collection("reviews").Find(ctx, filter, options.Find().SetSort(bson.M{"created_at": -1}).SetLimit(100))
+	page, limit := 1, 25
+	if raw := c.Query("page"); raw != "" {
+		fmt.Sscanf(raw, "%d", &page)
+	}
+	if raw := c.Query("limit"); raw != "" {
+		fmt.Sscanf(raw, "%d", &limit)
+	}
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 || limit > 100 {
+		limit = 25
+	}
+	total, err := h.db.Collection("reviews").CountDocuments(ctx, filter)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Reviews could not be counted"})
+		return
+	}
+	cursor, err := h.db.Collection("reviews").Find(ctx, filter, options.Find().SetSort(bson.M{"created_at": -1}).SetSkip(int64((page-1)*limit)).SetLimit(int64(limit)))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Reviews could not be loaded"})
+		return
+	}
 	defer cursor.Close(ctx)
 	var reviews []models.Review
-	cursor.All(ctx, &reviews)
+	if err := cursor.All(ctx, &reviews); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Reviews could not be loaded"})
+		return
+	}
 	if reviews == nil {
 		reviews = []models.Review{}
 	}
-	c.JSON(http.StatusOK, gin.H{"reviews": reviews, "total": len(reviews)})
+	productIDs := make([]string, 0, len(reviews))
+	for _, review := range reviews {
+		productIDs = append(productIDs, review.ProductID)
+	}
+	productNames := map[string]string{}
+	if len(productIDs) > 0 {
+		productCursor, productErr := h.db.Collection("products").Find(ctx, bson.M{"_id": bson.M{"$in": productIDs}}, options.Find().SetProjection(bson.M{"name": 1}))
+		if productErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Review product details could not be loaded"})
+			return
+		}
+		defer productCursor.Close(ctx)
+		var products []models.Product
+		if err := productCursor.All(ctx, &products); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Review product details could not be loaded"})
+			return
+		}
+		for _, product := range products {
+			productNames[product.ID] = product.Name
+		}
+	}
+	type adminReviewResponse struct {
+		models.Review
+		ProductName string `json:"product_name,omitempty"`
+	}
+	response := make([]adminReviewResponse, 0, len(reviews))
+	for _, review := range reviews {
+		response = append(response, adminReviewResponse{Review: review, ProductName: productNames[review.ProductID]})
+	}
+	totalPages := int(total) / limit
+	if int(total)%limit != 0 {
+		totalPages++
+	}
+	c.JSON(http.StatusOK, gin.H{"reviews": response, "total": total, "page": page, "total_pages": totalPages})
 }
 
 // AdminApprove — PUT /admin/reviews/:id/approve
 func (h *Handler) AdminApprove(c *gin.Context) {
 	var req struct {
-		IsApproved bool `json:"is_approved"`
+		IsApproved *bool `json:"is_approved" binding:"required"`
 	}
-	c.ShouldBindJSON(&req)
+	if err := c.ShouldBindJSON(&req); err != nil || req.IsApproved == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Approval value is required"})
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	result, _ := h.db.Collection("reviews").UpdateOne(ctx, bson.M{"_id": c.Param("id")},
-		bson.M{"$set": bson.M{"is_approved": req.IsApproved, "updated_at": time.Now()}})
+	result, err := h.db.Collection("reviews").UpdateOne(ctx, bson.M{"_id": c.Param("id")},
+		bson.M{"$set": bson.M{"is_approved": *req.IsApproved, "updated_at": time.Now()}})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Review could not be updated"})
+		return
+	}
 	if result.MatchedCount == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Review not found"})
 		return

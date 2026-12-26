@@ -252,8 +252,10 @@ the collected amount. Rates depend on your volume — check your dashboard's rat
 2. Find **API keys** in the dashboard (Settings/Developers section) — copy the
    public and private key.
 3. Do not configure a Shipmozo webhook unless Shipmozo provides a documented,
-   signed webhook contract for this account. LucubraElec uses authenticated
-   `/track-order` polling for shipment status.
+   signed webhook contract for this account. LucubraElec synchronizes manual
+   courier assignment to obtain the AWB, then refreshes `/track-order` on demand
+   when a customer opens tracking, with a 15-minute cache. It does not run a
+   background shipment-status poller.
 
 **What goes in backend `.env`:**
 ```

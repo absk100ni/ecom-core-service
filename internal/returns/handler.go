@@ -239,7 +239,25 @@ func (h *Handler) AdminList(c *gin.Context) {
 		filter["order_id"] = orderID
 	}
 
-	opts := options.Find().SetSort(bson.D{{Key: "created_at", Value: -1}}).SetLimit(100)
+	page, limit := 1, 25
+	if raw := c.Query("page"); raw != "" {
+		fmt.Sscanf(raw, "%d", &page)
+	}
+	if raw := c.Query("limit"); raw != "" {
+		fmt.Sscanf(raw, "%d", &limit)
+	}
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 || limit > 100 {
+		limit = 25
+	}
+	total, err := h.db.Collection("return_requests").CountDocuments(ctx, filter)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to count returns", "code": errcodes.ERtnListFailed.Code})
+		return
+	}
+	opts := options.Find().SetSort(bson.D{{Key: "created_at", Value: -1}}).SetSkip(int64((page - 1) * limit)).SetLimit(int64(limit))
 	cursor, err := h.db.Collection("return_requests").Find(ctx, filter, opts)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to list returns", "code": errcodes.ERtnListFailed.Code})
@@ -252,7 +270,62 @@ func (h *Handler) AdminList(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to decode returns", "code": errcodes.ERtnListFailed.Code})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"return_requests": results, "total": len(results)})
+	orderIDs := make([]string, 0, len(results))
+	for _, request := range results {
+		orderIDs = append(orderIDs, request.OrderID)
+	}
+	ordersByID := map[string]models.Order{}
+	if len(orderIDs) > 0 {
+		orderCursor, orderErr := h.db.Collection("orders").Find(ctx, bson.M{"_id": bson.M{"$in": orderIDs}}, options.Find().SetProjection(bson.M{"order_number": 1, "shipping_address": 1, "items": 1}))
+		if orderErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Return order details could not be loaded", "code": errcodes.ERtnListFailed.Code})
+			return
+		}
+		defer orderCursor.Close(ctx)
+		var orders []models.Order
+		if err := orderCursor.All(ctx, &orders); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Return order details could not be loaded", "code": errcodes.ERtnListFailed.Code})
+			return
+		}
+		for _, order := range orders {
+			ordersByID[order.ID] = order
+		}
+	}
+	type adminReturnResponse struct {
+		models.ReturnRequest
+		OrderNumber  string `json:"order_number,omitempty"`
+		CustomerName string `json:"customer_name,omitempty"`
+		ItemsSummary string `json:"items_summary,omitempty"`
+	}
+	response := make([]adminReturnResponse, 0, len(results))
+	for _, request := range results {
+		row := adminReturnResponse{ReturnRequest: request}
+		if order, ok := ordersByID[request.OrderID]; ok {
+			row.OrderNumber = order.OrderNumber
+			row.CustomerName = order.ShippingAddress.Name
+			names := make([]string, 0, len(request.Items))
+			for _, requestedItem := range request.Items {
+				name := requestedItem.ProductID
+				for _, orderItem := range order.Items {
+					if orderItem.ProductID == requestedItem.ProductID && orderItem.VariantID == requestedItem.VariantID {
+						name = orderItem.Name
+						if orderItem.VariantLabel != "" {
+							name += " (" + orderItem.VariantLabel + ")"
+						}
+						break
+					}
+				}
+				names = append(names, fmt.Sprintf("%s × %d", name, requestedItem.Qty))
+			}
+			row.ItemsSummary = strings.Join(names, ", ")
+		}
+		response = append(response, row)
+	}
+	totalPages := int(total) / limit
+	if int(total)%limit != 0 {
+		totalPages++
+	}
+	c.JSON(http.StatusOK, gin.H{"return_requests": response, "total": total, "page": page, "total_pages": totalPages})
 }
 
 func validReturnTransition(current, next string) bool {

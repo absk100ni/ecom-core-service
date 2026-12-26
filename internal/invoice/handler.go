@@ -367,6 +367,9 @@ func (h *Handler) fetchProducts(ctx context.Context, ids []string) map[string]*m
 
 type InvoiceLine struct {
 	Description  string
+	SKU          string
+	VariantLabel string
+	ImageURL     string
 	HSN          string
 	Qty          int
 	UnitPrice    int // paise before line discount
@@ -424,6 +427,12 @@ func (h *Handler) computeInvoiceLines(order *models.Order, prodMap map[string]*m
 	for i, item := range order.Items {
 		rate := item.GSTPercent
 		hsn := item.HSNCode
+		imageURL := item.Image
+		if imageURL == "" {
+			if product, ok := prodMap[item.ProductID]; ok {
+				imageURL = product.Thumbnail
+			}
+		}
 		if rate <= 0 || hsn == "" {
 			// Backward compatibility for orders created before tax fields were
 			// snapshotted. New orders never depend on mutable catalog tax data.
@@ -441,8 +450,8 @@ func (h *Handler) computeInvoiceLines(order *models.Order, prodMap map[string]*m
 		taxable := GSTInclusiveTaxable(lineTotal, rate)
 		gst := lineTotal - taxable
 		lines = append(lines, InvoiceLine{
-			Description: item.Name, HSN: hsn, Qty: item.Quantity,
-			UnitPrice: item.Price, Discount: discounts[i], TaxableValue: taxable,
+			Description: item.Name, SKU: item.SKU, VariantLabel: item.VariantLabel, ImageURL: imageURL,
+			HSN: hsn, Qty: item.Quantity, UnitPrice: item.Price, Discount: discounts[i], TaxableValue: taxable,
 			GSTRate: rate, GSTAmount: gst, LineTotal: lineTotal,
 		})
 		invoiceTotal += lineTotal
