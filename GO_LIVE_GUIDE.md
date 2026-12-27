@@ -248,7 +248,8 @@ COD (cash-on-delivery) collection for the balance amount.
 the collected amount. Rates depend on your volume — check your dashboard's rate card.
 
 **Steps:**
-1. Register as a seller at shipmozo.com → complete KYC (GSTIN, bank, pickup address).
+1. Register as a seller at shipmozo.com → complete KYC with the documents
+   Shipmozo requires for the chosen business type (never enter a placeholder GSTIN).
 2. Find **API keys** in the dashboard (Settings/Developers section) — copy the
    public and private key.
 3. Do not configure a Shipmozo webhook unless Shipmozo provides a documented,
@@ -300,34 +301,41 @@ CONTACT_NOTIFY_EMAIL=you@yourstore.com
 
 ---
 
-## 11. GSTIN — Tax Registration 🔴 (legal, not a platform)
+## 11. GST registration mode 🔴 (legal decision, not a platform default)
 
-**What it is:** Your GST number. Selling electronics online in India requires GST
-registration, and your invoices legally must show it (the invoice generator we
-built prints it on every invoice).
+Confirm with a qualified accountant whether GST registration is required for the
+business's turnover, goods, states and sales channels. Never enter a placeholder
+GSTIN or collect GST while unregistered.
 
-**Cost:** Registration is **FREE** on gst.gov.in (a CA typically charges
-₹1,500–3,000 to do it for you). Note: payment gateways and Shipmozo KYC also
-ask for it — get this early.
+The backend requires the decision to be explicit:
 
-**What goes in backend `.env`:**
-```
-BUSINESS_LEGAL_NAME=Your Company Pvt Ltd / Your Name (Proprietor)
-BUSINESS_ADDRESS=Full registered address
-BUSINESS_GSTIN=27XXXXX1234X1Z5
+```text
+BUSINESS_GST_REGISTERED=false
+BUSINESS_LEGAL_NAME=Your legal/proprietorship name
+BUSINESS_ADDRESS=Your real business address
 BUSINESS_STATE=Maharashtra
-BUSINESS_STATE_CODE=27
 ```
-(State code = first 2 digits of your GSTIN.)
 
-**Also fill the same business identity + a grievance officer (can be you) in the
-storefront `.env`** — India's e-commerce rules require these displayed on the site:
+In this mode invoices and credit notes omit GSTIN, HSN and all GST breakdowns.
+Also set `VITE_BUSINESS_GST_REGISTERED=false` in the storefront.
+
+After registration, keep `CHECKOUT_ENABLED=false`, switch both registration values to
+`true`, configure the real GST identity and shipping tax values, redeploy, and
+populate every active product's GST rate and HSN through admin. Only then enable
+checkout; startup blocks registered checkout while any active product lacks tax data:
+
+```text
+BUSINESS_GST_REGISTERED=true
+BUSINESS_GSTIN=27XXXXX1234X1Z5
+BUSINESS_STATE_CODE=27
+SHIPPING_GST_PERCENT=<accountant-confirmed rate>
+SHIPPING_HSN_CODE=<accountant-confirmed HSN/SAC>
+VITE_BUSINESS_GST_REGISTERED=true
+VITE_BUSINESS_GSTIN=27XXXXX1234X1Z5
 ```
-VITE_BUSINESS_LEGAL_NAME=...   VITE_BUSINESS_ADDRESS=...
-VITE_SUPPORT_EMAIL=...         VITE_SUPPORT_PHONE=...
-VITE_GRIEVANCE_OFFICER_NAME=...  VITE_GRIEVANCE_OFFICER_EMAIL=...  VITE_GRIEVANCE_OFFICER_PHONE=...
-VITE_BUSINESS_GSTIN=...
-```
+
+The storefront must always contain the real business identity, support contacts
+and grievance officer details required for the chosen business structure.
 
 ---
 
@@ -451,7 +459,7 @@ STORE_URL=https://yourstore.com
 |---|---|
 | DLT registration (SMS compliance) | ~₹5,900 |
 | Domain (year 1) | ₹800–1,500 |
-| GST registration (CA optional) | ₹0–3,000 |
+| GST registration, if required (CA optional) | ₹0–3,000 |
 | **Total one-time** | **~₹7,000–10,000** |
 
 ### Monthly fixed (launch configuration)
@@ -484,7 +492,7 @@ Atlas M10). Your ad spend will likely exceed all infrastructure costs combined.
 
 ## 16. Recommended Order of Doing Things
 
-1. **Week 1 (slow approvals — start first):** GST registration ⏰ · Razorpay activation ⏰
+1. **Week 1 (slow approvals — start first):** Confirm GST obligations with a CA · Razorpay activation ⏰
 2. **Day 1–2 (fast):** Domain + Cloudflare · MongoDB Atlas · Upstash · AWS S3+IAM · Google OAuth · Zoho Mail · Meta Pixel · GA4
 3. **Deploy:** VPS + backend `.env` · Vercel for both frontends
 4. **Verify with test keys:** full Razorpay test purchase and refund → invoice downloads → notifications arrive → admin sees order

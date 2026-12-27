@@ -399,12 +399,18 @@ func (h *Handler) buildOrder(ctx context.Context, userID string, cartItems []mod
 			maxAdvancePercent = *product.AdvancePercent
 		}
 
+		gstPercent := product.GSTPercent
+		hsnCode := product.HSNCode
+		if h.cfg == nil || !h.cfg.BusinessGSTRegistered {
+			gstPercent = 0
+			hsnCode = ""
+		}
 		items = append(items, models.OrderItem{
 			ProductID: product.ID, VariantID: ci.VariantID, VariantLabel: variantLabel,
 			Name: product.Name, SKU: product.SKU, Price: unitPrice,
 			Quantity: ci.Quantity, Image: product.Thumbnail, Weight: product.Weight,
 			LengthCM: product.LengthCM, WidthCM: product.WidthCM, HeightCM: product.HeightCM,
-			GSTPercent: product.GSTPercent, HSNCode: product.HSNCode,
+			GSTPercent: gstPercent, HSNCode: hsnCode,
 		})
 		if ci.Price > 0 && ci.Price != unitPrice {
 			return nil, items, nil, fmt.Errorf("%w: %s", ErrPriceChanged, product.Name)
@@ -1226,7 +1232,7 @@ func (h *Handler) ProcessRefund(c *gin.Context) {
 		return
 	}
 	if (order.Status == "delivered" || order.Status == "returned") && order.InvoiceNumber == "" {
-		c.JSON(http.StatusConflict, gin.H{"error": "Issue the tax invoice before refunding a delivered order so a credit note can be recorded", "code": errcodes.EOrdRefundFailed.Code})
+		c.JSON(http.StatusConflict, gin.H{"error": "Issue the invoice before refunding a delivered order so a credit note can be recorded", "code": errcodes.EOrdRefundFailed.Code})
 		return
 	}
 

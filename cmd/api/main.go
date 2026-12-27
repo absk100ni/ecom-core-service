@@ -48,6 +48,10 @@ import (
 
 var appLog = logger.New("APP", "STARTUP")
 
+func requiresRegisteredCatalogValidation(cfg *config.Config) bool {
+	return cfg != nil && cfg.Environment == "production" && cfg.CheckoutEnabled && cfg.BusinessGSTRegistered
+}
+
 func main() {
 	cfg := config.Load()
 	if err := config.ValidateProduction(cfg); err != nil {
@@ -95,6 +99,11 @@ func main() {
 	ensureIndexes(db)
 	if err := ensureCriticalIndexes(db); err != nil {
 		log.Fatalf("Critical database index setup failed: %v", err)
+	}
+	if requiresRegisteredCatalogValidation(cfg) {
+		if err := product.ValidateRegisteredCatalog(ctx, db); err != nil {
+			log.Fatalf("GST catalog readiness failed: %v", err)
+		}
 	}
 
 	// Redis cache
@@ -176,7 +185,7 @@ func main() {
 
 	// Init handlers
 	authH := auth.NewHandler(db, cfg)
-	productH := product.NewHandler(db, appCache)
+	productH := product.NewHandler(db, appCache, cfg)
 	cartH := cart.NewHandler(db)
 	orderH := order.NewHandler(db, cfg)
 	if isProduction && !orderH.SupportsTransactions() {

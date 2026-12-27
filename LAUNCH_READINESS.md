@@ -39,14 +39,15 @@ Service: `ecom-core-service`. Set these under Variables, then redeploy.
 | `SHIPPING_WEBHOOK_TOKEN` | Random string; the same value goes in Shipmozo's webhook `x-api-key` header (section 3). Without it the shipping webhook is rejected in production. | [ ] |
 | `S3_BUCKET` | Private bucket name | [ ] |
 | `S3_REGION` | e.g. `ap-south-1` | [ ] |
-| `S3_PUBLIC_BASE_URL` | Public read origin for images (CloudFront or bucket website URL). Bucket itself stays private. | [ ] |
-| `BUSINESS_LEGAL_NAME` | Registered business name (printed on invoices) | [ ] |
-| `BUSINESS_ADDRESS` | Registered address (printed on invoices) | [ ] |
-| `BUSINESS_GSTIN` | 15-character GSTIN | [ ] |
-| `BUSINESS_STATE` | e.g. `Haryana` | [ ] |
-| `BUSINESS_STATE_CODE` | 2-digit GST state code, e.g. `06` | [ ] |
-| `SHIPPING_GST_PERCENT` | GST rate on shipping (confirm with accountant) | [ ] |
-| `SHIPPING_HSN_CODE` | HSN/SAC for shipping (confirm with accountant) | [ ] |
+| `S3_PUBLIC_BASE_URL` | CloudFront HTTPS origin for images. Bucket itself stays private. | [ ] |
+| `BUSINESS_GST_REGISTERED` | Explicitly `false` for a non-GST business; set `true` only after registration | [ ] |
+| `BUSINESS_LEGAL_NAME` | Legal/proprietorship name (printed on invoices) | [ ] |
+| `BUSINESS_ADDRESS` | Real business address (printed on invoices) | [ ] |
+| `BUSINESS_STATE` | e.g. `Maharashtra` | [ ] |
+| `BUSINESS_GSTIN` | Required only when `BUSINESS_GST_REGISTERED=true` | [ ] |
+| `BUSINESS_STATE_CODE` | Required only when `BUSINESS_GST_REGISTERED=true` | [ ] |
+| `SHIPPING_GST_PERCENT` | Required only when `BUSINESS_GST_REGISTERED=true` | [ ] |
+| `SHIPPING_HSN_CODE` | Required only when `BUSINESS_GST_REGISTERED=true` | [ ] |
 | `STORE_NAME` | `LucubraElec` (default `ElectroMart` is rejected) | [ ] |
 | `STORE_URL` | `https://lucubraelec.in` (must be HTTPS, not the default) | [ ] |
 | `CHECKOUT_ENABLED` | `false` for first deploy; flip to `true` in step 5 | [ ] |
@@ -101,7 +102,8 @@ adding them, trigger a redeploy (Deployments → ⋯ → Redeploy); Vite bakes
 | `VITE_BUSINESS_ADDRESS` | Same as backend | [ ] |
 | `VITE_SUPPORT_EMAIL` | Customer support email | [ ] |
 | `VITE_SUPPORT_PHONE` | Customer support phone | [ ] |
-| `VITE_BUSINESS_GSTIN` | Same as backend | [ ] |
+| `VITE_BUSINESS_GST_REGISTERED` | Match backend `BUSINESS_GST_REGISTERED` | [ ] |
+| `VITE_BUSINESS_GSTIN` | Required only when registered | [ ] |
 | `VITE_GRIEVANCE_OFFICER_NAME` | Required by Consumer Protection (E-Commerce) Rules 2020 | [ ] |
 | `VITE_GRIEVANCE_OFFICER_EMAIL` | | [ ] |
 | `VITE_GRIEVANCE_OFFICER_PHONE` | | [ ] |
@@ -157,7 +159,7 @@ Admin credentials are **not** Vite variables; they live in Railway (`ADMIN_EMAIL
 | Admin login | Log in with `ADMIN_EMAIL`, then change the password | [ ] |
 | Storefront loads | Home renders catalog; browser console has **no CORS errors** | [ ] |
 | Google sign-in | Sign in on the storefront with a real Google account | [ ] |
-| Catalog | Create one real product in admin with price, stock, weight, dimensions, GST %, HSN; it appears on the storefront with its image (served from `S3_PUBLIC_BASE_URL`) | [ ] |
+| Catalog | Create one real product in admin with price, stock, weight and dimensions. GST % and HSN are required only in registered mode. It appears on the storefront with its image (served from `S3_PUBLIC_BASE_URL`) | [ ] |
 | Checkout gate | Storefront checkout shows "temporarily unavailable" (expected while `CHECKOUT_ENABLED=false`) | [ ] |
 
 ---
@@ -170,7 +172,7 @@ Set `CHECKOUT_ENABLED=true` in Railway and redeploy, then:
 |---|---|---|
 | Place a **full-payment** order with a real card/UPI | Razorpay modal opens, payment succeeds, order shows `confirmed` in admin within seconds | [ ] |
 | Razorpay dashboard | Payment shows **captured** (not authorized) | [ ] |
-| Admin → order → View Invoice | Invoice opens in a new tab with `INV-…` number, your GSTIN and the correct tax split | [ ] |
+| Admin → order → View Invoice | Invoice opens in a new tab with `INV-…`; GSTIN and tax split appear only in registered mode | [ ] |
 | Customer → My Orders → Cancel | Order shows `cancelled`; payment shows `refund_pending` then `refunded`; refund visible in Razorpay dashboard | [ ] |
 | Credit note | Admin → order → Credit Note button appears and opens | [ ] |
 | Place a **partial-payment** order (default 20% advance) | Advance charged; `COD due` shown in admin | [ ] |

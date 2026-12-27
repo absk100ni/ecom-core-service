@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"testing"
 
+	"ecom-core-service/internal/config"
 	"ecom-core-service/internal/models"
 
 	"github.com/google/uuid"
@@ -13,6 +14,24 @@ import (
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
+
+func TestProductTaxValidationFollowsRegistrationMode(t *testing.T) {
+	nonGST := &Handler{cfg: &config.Config{BusinessGSTRegistered: false}}
+	if err := nonGST.validateProductTax(0, ""); err != nil {
+		t.Fatalf("non-GST product should allow empty tax fields: %v", err)
+	}
+	if err := nonGST.validateProductTax(18, "9405"); err == nil {
+		t.Fatal("non-GST product must reject GST fields")
+	}
+
+	registered := &Handler{cfg: &config.Config{BusinessGSTRegistered: true}}
+	if err := registered.validateProductTax(18, "9405"); err != nil {
+		t.Fatalf("registered product tax fields should pass: %v", err)
+	}
+	if err := registered.validateProductTax(0, ""); err == nil {
+		t.Fatal("registered product must require GST fields")
+	}
+}
 
 func TestComputeLevel(t *testing.T) {
 	tests := []struct {
@@ -177,7 +196,7 @@ func TestActiveCategoryValidationAndDescendantRebuild(t *testing.T) {
 	if _, err := db.Collection("categories").InsertMany(ctx, categories); err != nil {
 		t.Fatal(err)
 	}
-	handler := NewHandler(db, nil)
+	handler := NewHandler(db, nil, nil)
 	if !handler.activeCategoryExists(ctx, "root-a") || !handler.activeCategoryExists(ctx, "root-b") || handler.activeCategoryExists(ctx, "inactive") || handler.activeCategoryExists(ctx, "missing") {
 		t.Fatal("active category validation returned an incorrect result")
 	}

@@ -320,14 +320,17 @@ func (p *shipmozoProvider) PushOrder(ctx context.Context, req ShipmentRequest) (
 			}
 			allocatedDiscount += lineDiscount
 		}
-		items = append(items, map[string]interface{}{
+		productDetail := map[string]interface{}{
 			"name":       it.Name,
 			"sku_number": it.SKU,
 			"quantity":   it.Quantity,
 			"unit_price": float64(it.Price) / 100.0,
 			"discount":   float64(lineDiscount) / 100.0,
-			"hsn":        it.HSNCode,
-		})
+		}
+		if it.HSNCode != "" {
+			productDetail["hsn"] = it.HSNCode
+		}
+		items = append(items, productDetail)
 	}
 
 	codAmount := ""
