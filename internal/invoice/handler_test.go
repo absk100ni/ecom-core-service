@@ -120,7 +120,7 @@ func TestCGSTSGSTSplit(t *testing.T) {
 }
 
 func TestInvoiceLinesRequireProductTaxData(t *testing.T) {
-	handler := &Handler{cfg: &config.Config{}}
+	handler := &Handler{cfg: &config.Config{BusinessGSTRegistered: true}}
 	order := &models.Order{Subtotal: 11800, Total: 11800, Items: []models.OrderItem{{ProductID: "product-1", Name: "Work Light", Price: 11800, Quantity: 1}}}
 
 	if _, err := handler.computeInvoiceLines(order, map[string]*models.Product{}); err == nil {
@@ -134,7 +134,7 @@ func TestInvoiceLinesRequireProductTaxData(t *testing.T) {
 }
 
 func TestInvoiceLinesUseExplicitProductTaxData(t *testing.T) {
-	handler := &Handler{cfg: &config.Config{}}
+	handler := &Handler{cfg: &config.Config{BusinessGSTRegistered: true}}
 	order := &models.Order{Subtotal: 11800, Total: 11800, Items: []models.OrderItem{{ProductID: "product-1", Name: "Work Light", SKU: "WL-1", VariantLabel: "Color: Blue", Image: "https://cdn.example.com/work-light.png", Price: 11800, Quantity: 1}}}
 	lines, err := handler.computeInvoiceLines(order, map[string]*models.Product{
 		"product-1": {ID: "product-1", GSTPercent: 18, HSNCode: "9405"},
@@ -148,7 +148,7 @@ func TestInvoiceLinesUseExplicitProductTaxData(t *testing.T) {
 }
 
 func TestInvoiceLinesUseCatalogImageForLegacyOrder(t *testing.T) {
-	handler := &Handler{cfg: &config.Config{}}
+	handler := &Handler{cfg: &config.Config{BusinessGSTRegistered: true}}
 	order := &models.Order{Subtotal: 11800, Total: 11800, Items: []models.OrderItem{{ProductID: "product-1", Name: "Legacy Light", Price: 11800, Quantity: 1, GSTPercent: 18, HSNCode: "9405"}}}
 	lines, err := handler.computeInvoiceLines(order, map[string]*models.Product{
 		"product-1": {ID: "product-1", Thumbnail: "https://cdn.example.com/legacy-light.png"},
@@ -162,7 +162,7 @@ func TestInvoiceLinesUseCatalogImageForLegacyOrder(t *testing.T) {
 }
 
 func TestInvoiceLinesAllocateDiscountAndTaxShipping(t *testing.T) {
-	handler := &Handler{cfg: &config.Config{ShippingGSTPercent: 18, ShippingHSNCode: "996812"}}
+	handler := &Handler{cfg: &config.Config{BusinessGSTRegistered: true, ShippingGSTPercent: 18, ShippingHSNCode: "996812"}}
 	order := &models.Order{
 		Subtotal: 23600, Discount: 2360, ShippingCost: 1180, Total: 22420,
 		Items: []models.OrderItem{
@@ -198,11 +198,62 @@ func TestInvoiceLinesAllocateDiscountAndTaxShipping(t *testing.T) {
 }
 
 func TestInvoiceRejectsUnconfiguredShippingTax(t *testing.T) {
-	handler := &Handler{cfg: &config.Config{}}
+	handler := &Handler{cfg: &config.Config{BusinessGSTRegistered: true}}
 	order := &models.Order{Subtotal: 11800, ShippingCost: 500, Total: 12300, Items: []models.OrderItem{{ProductID: "p1", Name: "Light", Price: 11800, Quantity: 1}}}
 	_, err := handler.computeInvoiceLines(order, map[string]*models.Product{"p1": {ID: "p1", GSTPercent: 18, HSNCode: "9405"}})
 	if err == nil {
 		t.Fatal("expected shipping tax configuration to be required")
+	}
+}
+
+func TestNonGSTInvoiceLinesRequireNoTaxMetadata(t *testing.T) {
+	handler := &Handler{cfg: &config.Config{BusinessGSTRegistered: false}}
+	order := &models.Order{
+		Subtotal: 11800, ShippingCost: 500, Total: 12300,
+		Items: []models.OrderItem{{ProductID: "p1", Name: "Light", Price: 11800, Quantity: 1, GSTPercent: 18, HSNCode: "9405"}},
+	}
+	lines, err := handler.computeInvoiceLines(order, map[string]*models.Product{})
+	if err != nil {
+		t.Fatalf("non-GST invoice should not require product or shipping tax data: %v", err)
+	}
+	if len(lines) != 2 {
+		t.Fatalf("line count = %d, want 2", len(lines))
+	}
+	for _, line := range lines {
+		if line.GSTRate != 0 || line.GSTAmount != 0 || line.HSN != "" || line.TaxableValue != line.LineTotal {
+			t.Fatalf("non-GST line contains tax metadata: %+v", line)
+		}
+	}
+}
+
+func TestNonGSTInvoiceHTMLAndCreditNoteOmitTaxClaims(t *testing.T) {
+	handler := &Handler{cfg: &config.Config{
+		BusinessGSTRegistered: true, BusinessLegalName: "Future GST Seller", BusinessAddress: "Future Address",
+		BusinessGSTIN: "27ABCDE1234F1Z5", BusinessState: "Maharashtra", BusinessStateCode: "27",
+		StoreName: "LucubraElec", StoreURL: "https://lucubraelec.example",
+	}}
+	now := time.Now()
+	order := &models.Order{
+		OrderNumber: "ORD-1", InvoiceNumber: "INV-1", InvoiceDate: &now, Subtotal: 11800, Total: 11800,
+		InvoiceGSTRegistered: false, InvoiceGSTModeSet: true,
+		InvoiceBusinessLegalName: "Lucubra Electronics", InvoiceBusinessAddress: "10 Test Road", InvoiceBusinessState: "Maharashtra",
+		ShippingAddress: models.Address{Name: "Customer", Line1: "1 Market Road", City: "Mumbai", State: "Maharashtra", Pincode: "400001"},
+	}
+	line := InvoiceLine{Description: "Work Light", Qty: 1, UnitPrice: 11800, TaxableValue: 11800, LineTotal: 11800}
+	invoiceHTML := handler.renderInvoiceHTML(order, []InvoiceLine{line}, true)
+	for _, forbidden := range []string{"TAX INVOICE", "GSTIN", "HSN/SAC", "CGST", "SGST", "IGST", "GST credit"} {
+		if strings.Contains(invoiceHTML, forbidden) {
+			t.Fatalf("non-GST invoice contains %q", forbidden)
+		}
+	}
+	if !strings.Contains(invoiceHTML, ">INVOICE<") || !strings.Contains(invoiceHTML, "computer-generated invoice") || !strings.Contains(invoiceHTML, "Lucubra Electronics") || strings.Contains(invoiceHTML, "Future GST Seller") {
+		t.Fatal("non-GST invoice identity or historical snapshot is incorrect")
+	}
+
+	note := &models.CreditNote{Number: "CN-1", Date: now, InvoiceNumber: "INV-1", RefundID: "refund-1", Amount: 11800, Lines: []models.CreditNoteLine{{Description: "Work Light", TaxableValue: 11800, LineTotal: 11800}}}
+	creditHTML := handler.renderCreditNoteHTML(order, note)
+	if strings.Contains(creditHTML, "GST") || strings.Contains(creditHTML, "HSN") || !strings.Contains(creditHTML, "CREDIT NOTE") {
+		t.Fatalf("unexpected non-GST credit note: %s", creditHTML)
 	}
 }
 
@@ -245,7 +296,11 @@ func TestConcurrentInvoiceAssignmentUsesOneNumber(t *testing.T) {
 	if _, err := db.Collection("orders").InsertOne(ctx, order); err != nil {
 		t.Fatal(err)
 	}
-	handler := &Handler{db: db, cfg: &config.Config{}}
+	handler := &Handler{db: db, cfg: &config.Config{
+		BusinessGSTRegistered: true, BusinessLegalName: "Seller", BusinessAddress: "Address",
+		BusinessGSTIN: "27ABCDE1234F1Z5", BusinessState: "Maharashtra", BusinessStateCode: "27",
+		ShippingGSTPercent: 18, ShippingHSNCode: "996812",
+	}}
 	const callers = 20
 	results := make(chan string, callers)
 	errs := make(chan error, callers)
@@ -277,17 +332,20 @@ func TestConcurrentInvoiceAssignmentUsesOneNumber(t *testing.T) {
 			t.Fatalf("concurrent callers observed %q and %q", winner, number)
 		}
 	}
-	var stored bson.M
+	var stored models.Order
 	if err := db.Collection("orders").FindOne(ctx, bson.M{"_id": order.ID}).Decode(&stored); err != nil {
 		t.Fatal(err)
 	}
-	if stored["invoice_number"] != winner {
-		t.Fatalf("stored invoice = %v, winner = %s", stored["invoice_number"], winner)
+	if stored.InvoiceNumber != winner {
+		t.Fatalf("stored invoice = %v, winner = %s", stored.InvoiceNumber, winner)
+	}
+	if !stored.InvoiceGSTModeSet || !stored.InvoiceGSTRegistered || stored.InvoiceBusinessGSTIN != "27ABCDE1234F1Z5" || stored.InvoiceShippingGSTPercent != 18 || stored.InvoiceShippingHSNCode != "996812" {
+		t.Fatalf("invoice registration snapshot was not persisted: %+v", stored)
 	}
 }
 
 func TestInvoiceHTMLEscapesCustomerAndCatalogContent(t *testing.T) {
-	handler := &Handler{cfg: &config.Config{BusinessLegalName: "Seller", BusinessAddress: "Address", BusinessGSTIN: "GST", BusinessState: "Delhi", BusinessStateCode: "07", StoreName: "LucubraElec", StoreURL: "javascript:alert(4)"}}
+	handler := &Handler{cfg: &config.Config{BusinessGSTRegistered: true, BusinessLegalName: "Seller", BusinessAddress: "Address", BusinessGSTIN: "GST", BusinessState: "Delhi", BusinessStateCode: "07", StoreName: "LucubraElec", StoreURL: "javascript:alert(4)"}}
 	now := time.Now()
 	order := &models.Order{
 		OrderNumber: "ORD-1", InvoiceNumber: "INV-1", InvoiceDate: &now,
@@ -302,7 +360,7 @@ func TestInvoiceHTMLEscapesCustomerAndCatalogContent(t *testing.T) {
 }
 
 func TestInvoiceHTMLIncludesProfessionalLayoutAndProductPhoto(t *testing.T) {
-	handler := &Handler{cfg: &config.Config{BusinessLegalName: "Lucubra Electronics", BusinessAddress: "10 Test Road", BusinessGSTIN: "06AAAAA0000A1Z5", BusinessState: "Haryana", BusinessStateCode: "06", StoreName: "LucubraElec", StoreURL: "https://lucubraelec.example"}}
+	handler := &Handler{cfg: &config.Config{BusinessGSTRegistered: true, BusinessLegalName: "Lucubra Electronics", BusinessAddress: "10 Test Road", BusinessGSTIN: "06AAAAA0000A1Z5", BusinessState: "Haryana", BusinessStateCode: "06", StoreName: "LucubraElec", StoreURL: "https://lucubraelec.example"}}
 	now := time.Now()
 	order := &models.Order{
 		OrderNumber: "ORD-1", InvoiceNumber: "INV-1", InvoiceDate: &now, Subtotal: 11800, Total: 11800, PaymentMethod: "Razorpay",
@@ -326,7 +384,7 @@ func TestAmountInWordsUsesIndianCurrency(t *testing.T) {
 }
 
 func TestInvoiceUsesOrderTaxSnapshotAfterCatalogChanges(t *testing.T) {
-	handler := &Handler{cfg: &config.Config{}}
+	handler := &Handler{cfg: &config.Config{BusinessGSTRegistered: true}}
 	order := &models.Order{Subtotal: 11800, Total: 11800, Items: []models.OrderItem{{ProductID: "p1", Name: "Light", Price: 11800, Quantity: 1, GSTPercent: 18, HSNCode: "9405"}}}
 	lines, err := handler.computeInvoiceLines(order, map[string]*models.Product{"p1": {ID: "p1", GSTPercent: 5, HSNCode: "changed"}})
 	if err != nil {
@@ -352,7 +410,7 @@ func TestCreditNoteAllocationAndIdempotency(t *testing.T) {
 	if _, err := db.Collection("orders").InsertOne(ctx, order); err != nil {
 		t.Fatal(err)
 	}
-	handler := &Handler{db: db, cfg: &config.Config{}}
+	handler := &Handler{db: db, cfg: &config.Config{BusinessGSTRegistered: true}}
 	if err := handler.IssueCreditNote(ctx, &order, "refund-1", 11800); err != nil {
 		t.Fatal(err)
 	}

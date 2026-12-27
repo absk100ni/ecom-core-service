@@ -19,7 +19,7 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-var log = logger.New("INVOICE", "GST")
+var log = logger.New("INVOICE", "BILLING")
 
 type Handler struct {
 	db  *mongo.Database
@@ -30,8 +30,52 @@ func NewHandler(db *mongo.Database, cfg *config.Config) *Handler {
 	return &Handler{db: db, cfg: cfg}
 }
 
+func (h *Handler) gstRegistered() bool {
+	return h.cfg != nil && h.cfg.BusinessGSTRegistered
+}
+
+func (h *Handler) invoiceIdentityReady(order *models.Order) bool {
+	identity := h.sellerIdentityForOrder(order)
+	if identity.LegalName == "" || identity.Address == "" || identity.State == "" {
+		return false
+	}
+	return !h.gstRegisteredForOrder(order) || (identity.GSTIN != "" && identity.StateCode != "")
+}
+
+func (h *Handler) gstRegisteredForOrder(order *models.Order) bool {
+	if order != nil && order.InvoiceNumber != "" {
+		if order.InvoiceGSTModeSet {
+			return order.InvoiceGSTRegistered
+		}
+		// Invoices issued before registration-mode snapshots were introduced were
+		// GST invoices by construction.
+		return true
+	}
+	return h.gstRegistered()
+}
+
+type sellerIdentity struct {
+	LegalName, Address, GSTIN, State, StateCode string
+}
+
+func (h *Handler) sellerIdentityForOrder(order *models.Order) sellerIdentity {
+	if order != nil && order.InvoiceBusinessLegalName != "" {
+		return sellerIdentity{
+			LegalName: order.InvoiceBusinessLegalName, Address: order.InvoiceBusinessAddress,
+			GSTIN: order.InvoiceBusinessGSTIN, State: order.InvoiceBusinessState, StateCode: order.InvoiceBusinessStateCode,
+		}
+	}
+	if h.cfg == nil {
+		return sellerIdentity{}
+	}
+	return sellerIdentity{
+		LegalName: h.cfg.BusinessLegalName, Address: h.cfg.BusinessAddress,
+		GSTIN: h.cfg.BusinessGSTIN, State: h.cfg.BusinessState, StateCode: h.cfg.BusinessStateCode,
+	}
+}
+
 func invoiceEligible(order *models.Order) error {
-	// Once issued, the original tax invoice is immutable and remains available
+	// Once issued, the original invoice is immutable and remains available
 	// after partial/full refunds. Refunds are represented by credit notes.
 	if order.InvoiceNumber != "" {
 		return nil
@@ -45,7 +89,7 @@ func invoiceEligible(order *models.Order) error {
 	return nil
 }
 
-// GetInvoice serves the GST invoice HTML for a customer's own order
+// GetInvoice serves the invoice HTML for a customer's own order
 func (h *Handler) GetInvoice(c *gin.Context) {
 	userID := c.GetString("user_id")
 	orderID := c.Param("id")
@@ -72,7 +116,7 @@ func (h *Handler) GetInvoice(c *gin.Context) {
 	h.serveInvoice(c, &order)
 }
 
-// AdminGetInvoice serves the GST invoice for admin
+// AdminGetInvoice serves the invoice for admin
 func (h *Handler) AdminGetInvoice(c *gin.Context) {
 	orderID := c.Param("id")
 
@@ -146,8 +190,8 @@ func (h *Handler) serveInvoice(c *gin.Context, order *models.Order) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if h.cfg.BusinessLegalName == "" || h.cfg.BusinessAddress == "" || h.cfg.BusinessGSTIN == "" || h.cfg.BusinessState == "" || h.cfg.BusinessStateCode == "" {
-		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "Business tax identity is incomplete; invoice cannot be issued", "code": errcodes.EInvNotReady.Code})
+	if !h.invoiceIdentityReady(order) {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "Business invoice identity is incomplete; invoice cannot be issued", "code": errcodes.EInvNotReady.Code})
 		return
 	}
 
@@ -173,6 +217,16 @@ func (h *Handler) serveInvoice(c *gin.Context, order *models.Order) {
 		}
 		order.InvoiceNumber = invNum
 		order.InvoiceDate = invDate
+		order.InvoiceGSTRegistered = h.gstRegistered()
+		order.InvoiceGSTModeSet = true
+		identity := h.sellerIdentityForOrder(order)
+		order.InvoiceBusinessLegalName = identity.LegalName
+		order.InvoiceBusinessAddress = identity.Address
+		order.InvoiceBusinessGSTIN = identity.GSTIN
+		order.InvoiceBusinessState = identity.State
+		order.InvoiceBusinessStateCode = identity.StateCode
+		order.InvoiceShippingGSTPercent = h.cfg.ShippingGSTPercent
+		order.InvoiceShippingHSNCode = h.cfg.ShippingHSNCode
 	}
 
 	buyerState := order.ShippingAddress.State
@@ -204,12 +258,21 @@ func (h *Handler) assignInvoiceNumber(ctx context.Context, order *models.Order) 
 
 	invNum := fmt.Sprintf("INV-%s-%06d", fy, result.Seq)
 	invDate := now
+	identity := h.sellerIdentityForOrder(order)
+	gstRegistered := h.gstRegistered()
 
 	// Store only if no invoice has been assigned. Concurrent callers may consume
 	// extra counter values, but exactly one number can win for an order.
 	updateResult, err := h.db.Collection("orders").UpdateOne(ctx,
 		bson.M{"_id": order.ID, "$or": []bson.M{{"invoice_number": ""}, {"invoice_number": bson.M{"$exists": false}}}},
-		bson.M{"$set": bson.M{"invoice_number": invNum, "invoice_date": invDate, "updated_at": now}},
+		bson.M{"$set": bson.M{
+			"invoice_number": invNum, "invoice_date": invDate, "updated_at": now,
+			"invoice_gst_registered": gstRegistered, "invoice_gst_mode_set": true,
+			"invoice_business_legal_name": identity.LegalName, "invoice_business_address": identity.Address,
+			"invoice_business_gstin": identity.GSTIN, "invoice_business_state": identity.State,
+			"invoice_business_state_code":  identity.StateCode,
+			"invoice_shipping_gst_percent": h.cfg.ShippingGSTPercent, "invoice_shipping_hsn_code": h.cfg.ShippingHSNCode,
+		}},
 	)
 	if err != nil {
 		return "", nil, fmt.Errorf("order update failed: %w", err)
@@ -231,8 +294,8 @@ func (h *Handler) assignInvoiceNumber(ctx context.Context, order *models.Order) 
 	return invNum, &invDate, nil
 }
 
-// IssueCreditNote records a tax breakdown for a successful refund against an
-// issued invoice. It is idempotent by provider refund id.
+// IssueCreditNote records the refunded line allocation against an issued
+// invoice. GST fields are populated only when the business is registered.
 func (h *Handler) IssueCreditNote(ctx context.Context, order *models.Order, refundID string, amount int) error {
 	if order.InvoiceNumber == "" {
 		return fmt.Errorf("credit note requires an issued invoice")
@@ -265,10 +328,15 @@ func (h *Handler) IssueCreditNote(ctx context.Context, order *models.Order, refu
 		if lineTotal == 0 {
 			continue
 		}
-		taxable := GSTInclusiveTaxable(lineTotal, line.GSTRate)
+		taxable := lineTotal
+		gstAmount := 0
+		if h.gstRegisteredForOrder(order) {
+			taxable = GSTInclusiveTaxable(lineTotal, line.GSTRate)
+			gstAmount = lineTotal - taxable
+		}
 		creditLines = append(creditLines, models.CreditNoteLine{
 			Description: line.Description, HSN: line.HSN, GSTRate: line.GSTRate,
-			TaxableValue: taxable, GSTAmount: lineTotal - taxable, LineTotal: lineTotal,
+			TaxableValue: taxable, GSTAmount: gstAmount, LineTotal: lineTotal,
 		})
 	}
 	now := time.Now()
@@ -384,6 +452,7 @@ func (h *Handler) computeInvoiceLines(order *models.Order, prodMap map[string]*m
 	if len(order.Items) == 0 {
 		return nil, fmt.Errorf("invoice requires at least one order item")
 	}
+	gstRegistered := h.gstRegisteredForOrder(order)
 
 	grossTotals := make([]int, len(order.Items))
 	grossSubtotal := 0
@@ -425,30 +494,38 @@ func (h *Handler) computeInvoiceLines(order *models.Order, prodMap map[string]*m
 	lines := make([]InvoiceLine, 0, len(order.Items)+1)
 	invoiceTotal := 0
 	for i, item := range order.Items {
-		rate := item.GSTPercent
-		hsn := item.HSNCode
+		rate := 0
+		hsn := ""
 		imageURL := item.Image
 		if imageURL == "" {
 			if product, ok := prodMap[item.ProductID]; ok {
 				imageURL = product.Thumbnail
 			}
 		}
-		if rate <= 0 || hsn == "" {
-			// Backward compatibility for orders created before tax fields were
-			// snapshotted. New orders never depend on mutable catalog tax data.
-			product, ok := prodMap[item.ProductID]
-			if !ok {
-				return nil, fmt.Errorf("tax data is unavailable for product %s", item.ProductID)
+		if gstRegistered {
+			rate = item.GSTPercent
+			hsn = item.HSNCode
+			if rate <= 0 || hsn == "" {
+				// Backward compatibility for orders created before tax fields were
+				// snapshotted. New orders never depend on mutable catalog tax data.
+				product, ok := prodMap[item.ProductID]
+				if !ok {
+					return nil, fmt.Errorf("tax data is unavailable for product %s", item.ProductID)
+				}
+				rate = product.GSTPercent
+				hsn = product.HSNCode
 			}
-			rate = product.GSTPercent
-			hsn = product.HSNCode
-		}
-		if rate <= 0 || rate > 100 || hsn == "" {
-			return nil, fmt.Errorf("GST rate and HSN code are required for %s", item.Name)
+			if rate <= 0 || rate > 100 || hsn == "" {
+				return nil, fmt.Errorf("GST rate and HSN code are required for %s", item.Name)
+			}
 		}
 		lineTotal := grossTotals[i] - discounts[i]
-		taxable := GSTInclusiveTaxable(lineTotal, rate)
-		gst := lineTotal - taxable
+		taxable := lineTotal
+		gst := 0
+		if gstRegistered {
+			taxable = GSTInclusiveTaxable(lineTotal, rate)
+			gst = lineTotal - taxable
+		}
 		lines = append(lines, InvoiceLine{
 			Description: item.Name, SKU: item.SKU, VariantLabel: item.VariantLabel, ImageURL: imageURL,
 			HSN: hsn, Qty: item.Quantity, UnitPrice: item.Price, Discount: discounts[i], TaxableValue: taxable,
@@ -458,14 +535,32 @@ func (h *Handler) computeInvoiceLines(order *models.Order, prodMap map[string]*m
 	}
 
 	if order.ShippingCost > 0 {
-		if h.cfg == nil || h.cfg.ShippingGSTPercent <= 0 || h.cfg.ShippingGSTPercent > 100 || h.cfg.ShippingHSNCode == "" {
-			return nil, fmt.Errorf("shipping GST percentage and HSN/SAC code are required when shipping is charged")
+		taxable := order.ShippingCost
+		gstRate := 0
+		gstAmount := 0
+		hsn := ""
+		if gstRegistered {
+			shippingGSTPercent := 0
+			shippingHSNCode := ""
+			if order.InvoiceNumber != "" && order.InvoiceGSTModeSet {
+				shippingGSTPercent = order.InvoiceShippingGSTPercent
+				shippingHSNCode = order.InvoiceShippingHSNCode
+			} else if h.cfg != nil {
+				shippingGSTPercent = h.cfg.ShippingGSTPercent
+				shippingHSNCode = h.cfg.ShippingHSNCode
+			}
+			if shippingGSTPercent <= 0 || shippingGSTPercent > 100 || shippingHSNCode == "" {
+				return nil, fmt.Errorf("shipping GST percentage and HSN/SAC code are required when shipping is charged")
+			}
+			gstRate = shippingGSTPercent
+			hsn = shippingHSNCode
+			taxable = GSTInclusiveTaxable(order.ShippingCost, gstRate)
+			gstAmount = order.ShippingCost - taxable
 		}
-		taxable := GSTInclusiveTaxable(order.ShippingCost, h.cfg.ShippingGSTPercent)
 		lines = append(lines, InvoiceLine{
-			Description: "Shipping", HSN: h.cfg.ShippingHSNCode, Qty: 1,
+			Description: "Shipping", HSN: hsn, Qty: 1,
 			UnitPrice: order.ShippingCost, TaxableValue: taxable,
-			GSTRate: h.cfg.ShippingGSTPercent, GSTAmount: order.ShippingCost - taxable,
+			GSTRate: gstRate, GSTAmount: gstAmount,
 			LineTotal: order.ShippingCost,
 		})
 		invoiceTotal += order.ShippingCost

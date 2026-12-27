@@ -241,7 +241,7 @@ func (s *Service) Scan(ctx context.Context) error {
 		{EventRefundReconciliation, "critical", "Refund provider outcome requires reconciliation", "Verify the provider refund before any retry", bson.M{"$or": []bson.M{{"refund_reconciliation_required": true}, {"refund_processing": true, "refund_processing_started_at": bson.M{"$lt": now.Add(-time.Duration(s.cfg.OpsRefundStaleMinutes) * time.Minute)}}}}, now},
 		{EventShipmentReconciliation, "critical", "Shipmozo and local shipment state require reconciliation", "Compare Shipmozo order/AWB with the local order before another shipment action", bson.M{"shipment_reconciliation_required": true}, now},
 		{EventShipmozoSyncFailed, "high", "Manual Shipmozo assignment has repeatedly failed to synchronize", "Check Shipmozo order detail availability and reconcile the provider order before fulfillment", bson.M{"shipmozo_sync_failures": bson.M{"$gte": 5}}, now},
-		{EventCreditNoteReconciliation, "critical", "Refund succeeded but GST credit note requires reconciliation", "Re-run credit note reconciliation before closing the refund incident", bson.M{"credit_note_reconciliation_required": true}, now},
+		{EventCreditNoteReconciliation, "critical", "Refund succeeded but the credit note requires reconciliation", "Re-run credit note reconciliation before closing the refund incident", bson.M{"credit_note_reconciliation_required": true}, now},
 	}
 	for _, check := range orderChecks {
 		cursor, err := s.db.Collection("orders").Find(ctx, check.filter, options.Find().SetProjection(bson.M{"_id": 1, "created_at": 1, "updated_at": 1}))

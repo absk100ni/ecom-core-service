@@ -65,6 +65,36 @@ func TestOneStockAllowsExactlyOneConcurrentReservation(t *testing.T) {
 	}
 }
 
+func TestOrderTaxSnapshotFollowsRegistrationMode(t *testing.T) {
+	db := concurrencyDB(t)
+	ctx := context.Background()
+	products := []interface{}{
+		models.Product{ID: "non-gst-product", Name: "Non GST Light", Category: "test", Price: 10000, Stock: 1, SKU: "NG-1", IsActive: true, GSTPercent: 18, HSNCode: "9405", Variants: []models.Variant{}, CreatedAt: time.Now(), UpdatedAt: time.Now()},
+		models.Product{ID: "gst-product", Name: "GST Light", Category: "test", Price: 10000, Stock: 1, SKU: "GST-1", IsActive: true, GSTPercent: 18, HSNCode: "9405", Variants: []models.Variant{}, CreatedAt: time.Now(), UpdatedAt: time.Now()},
+	}
+	if _, err := db.Collection("products").InsertMany(ctx, products); err != nil {
+		t.Fatal(err)
+	}
+
+	nonGSTHandler := &Handler{db: db, cfg: &config.Config{BusinessGSTRegistered: false, PartialPaymentEnabled: false}}
+	nonGSTOrder, _, _, err := nonGSTHandler.buildOrder(ctx, "user", []models.CartItem{{ProductID: "non-gst-product", Name: "Non GST Light", Price: 10000, Quantity: 1}}, models.Address{}, "", "", "full", false, uuid.NewString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nonGSTOrder.Items[0].GSTPercent != 0 || nonGSTOrder.Items[0].HSNCode != "" {
+		t.Fatalf("non-GST order retained tax metadata: %+v", nonGSTOrder.Items[0])
+	}
+
+	gstHandler := &Handler{db: db, cfg: &config.Config{BusinessGSTRegistered: true, PartialPaymentEnabled: false}}
+	gstOrder, _, _, err := gstHandler.buildOrder(ctx, "user", []models.CartItem{{ProductID: "gst-product", Name: "GST Light", Price: 10000, Quantity: 1}}, models.Address{}, "", "", "full", false, uuid.NewString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gstOrder.Items[0].GSTPercent != 18 || gstOrder.Items[0].HSNCode != "9405" {
+		t.Fatalf("registered order lost tax metadata: %+v", gstOrder.Items[0])
+	}
+}
+
 func TestArchiveDeadOrdersRetainsReconciliationEvidence(t *testing.T) {
 	db := concurrencyDB(t)
 	ctx := context.Background()

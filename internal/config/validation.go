@@ -15,6 +15,13 @@ type Check struct {
 }
 
 func ProductionChecks(c *Config) []Check {
+	gstModeReady := c.BusinessGSTRegisteredSet && c.BusinessGSTRegisteredValid
+	invoiceIdentityReady := c.BusinessLegalName != "" && c.BusinessAddress != "" && c.BusinessState != ""
+	shippingTaxReady := true
+	if c.BusinessGSTRegistered {
+		invoiceIdentityReady = invoiceIdentityReady && c.BusinessGSTIN != "" && c.BusinessStateCode != ""
+		shippingTaxReady = c.ShippingGSTPercent > 0 && c.ShippingGSTPercent <= 100 && c.ShippingHSNCode != ""
+	}
 	checks := []Check{
 		{Name: "bind_host", Required: true, Ready: c.BindHostSet && c.BindHost != "", Detail: "BIND_HOST must be explicitly configured"},
 		{Name: "jwt_secret", Required: true, Ready: len(c.JWTSecret) >= 32 && c.JWTSecret != "dev-secret-key", Detail: "JWT_SECRET must contain at least 32 characters"},
@@ -25,8 +32,9 @@ func ProductionChecks(c *Config) []Check {
 		{Name: "partial_payment", Required: true, Ready: c.PartialPaymentEnabled && c.PartialPaymentDefaultPercent >= 1 && c.PartialPaymentDefaultPercent <= 100 && !c.AllowFullCOD, Detail: "Launch requires PARTIAL_PAYMENT_ENABLED=true, a 1-100 default advance, and ALLOW_FULL_COD=false"},
 		{Name: "shipping", Required: true, Ready: c.ShipmozoPublicKey != "" && c.ShipmozoPrivateKey != "" && c.ShipmozoWarehouseID != "", Detail: "Shipmozo credentials and warehouse are required; tracking uses authenticated polling"},
 		{Name: "storage", Required: true, Ready: c.S3Bucket != "" && c.S3Region != "" && c.S3PublicBaseURL != "", Detail: "S3 bucket, region and controlled public CDN origin are required"},
-		{Name: "invoice_identity", Required: true, Ready: c.BusinessLegalName != "" && c.BusinessAddress != "" && c.BusinessGSTIN != "" && c.BusinessState != "" && c.BusinessStateCode != "", Detail: "Business identity and GST fields are required"},
-		{Name: "shipping_tax", Required: true, Ready: c.ShippingGSTPercent > 0 && c.ShippingGSTPercent <= 100 && c.ShippingHSNCode != "", Detail: "SHIPPING_GST_PERCENT and SHIPPING_HSN_CODE are required for tax invoices"},
+		{Name: "gst_registration_mode", Required: true, Ready: gstModeReady, Detail: "BUSINESS_GST_REGISTERED must be explicitly set to true or false"},
+		{Name: "invoice_identity", Required: true, Ready: invoiceIdentityReady, Detail: "Legal name, address and state are required; GSTIN and state code are additionally required when BUSINESS_GST_REGISTERED=true"},
+		{Name: "shipping_tax", Required: true, Ready: shippingTaxReady, Detail: "SHIPPING_GST_PERCENT and SHIPPING_HSN_CODE are required only when BUSINESS_GST_REGISTERED=true"},
 		{Name: "store_identity", Required: true, Ready: c.StoreName != "" && c.StoreName != "ElectroMart" && strings.HasPrefix(c.StoreURL, "https://") && c.StoreURL != "https://electromart.in", Detail: "STORE_NAME and an explicit HTTPS STORE_URL are required"},
 		{Name: "redis", Required: false, Ready: c.RedisAddr != "", Detail: "Redis is optional; the service falls back to process-local controls"},
 		{Name: "notifications", Required: false, Ready: c.NotificationURL != "" || c.SMTPHost != "" || c.WhatsAppAccessToken != "", Detail: "At least one notification channel is recommended"},

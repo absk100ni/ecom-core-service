@@ -111,6 +111,31 @@ func TestShipmozoCreateShipment_TwoStepFlow(t *testing.T) {
 	}
 }
 
+func TestShipmozoPushOrderOmitsEmptyHSN(t *testing.T) {
+	var pushBody map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &pushBody)
+		w.Write([]byte(`{"result":1,"message":"ok","data":{"order_id":"SMZ-778"}}`))
+	}))
+	defer srv.Close()
+
+	_, err := testProvider(srv.URL).PushOrder(context.Background(), ShipmentRequest{
+		OrderNumber: "ORD-NON-GST", OrderDate: time.Now(), PaymentType: "PREPAID",
+		CustomerName: "Ravi", CustomerPhone: "9876543210",
+		Address:     models.Address{Line1: "1 Test Rd", City: "Mumbai", State: "MH", Pincode: "400002"},
+		Items:       []models.OrderItem{{Name: "Bulb", SKU: "SKU1", Price: 14900, Quantity: 1}},
+		WeightGrams: 500, LengthCM: 30, WidthCM: 25, HeightCM: 5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := pushBody["product_detail"].([]interface{})
+	if _, exists := items[0].(map[string]interface{})["hsn"]; exists {
+		t.Fatalf("non-GST item must omit HSN: %v", items[0])
+	}
+}
+
 func TestShipmozoPublicTrackingURL(t *testing.T) {
 	got := shipmozoPublicTrackingURL("public key", "AWB/123")
 	want := "https://panel.shipmozo.com/track-order?uid=public+key&awb=AWB%2F123"

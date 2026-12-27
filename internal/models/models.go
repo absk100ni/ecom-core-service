@@ -47,8 +47,8 @@ type Product struct {
 	WidthCM        int       `json:"width_cm,omitempty" bson:"width_cm,omitempty"`
 	HeightCM       int       `json:"height_cm,omitempty" bson:"height_cm,omitempty"`
 	AdvancePercent *int      `json:"advance_percent,omitempty" bson:"advance_percent,omitempty"` // 0-100, nil=global default
-	GSTPercent     int       `json:"gst_percent,omitempty" bson:"gst_percent,omitempty"`         // per-product GST rate, 0=use default
-	HSNCode        string    `json:"hsn_code,omitempty" bson:"hsn_code,omitempty"`               // HSN/SAC code
+	GSTPercent     int       `json:"gst_percent,omitempty" bson:"gst_percent,omitempty"`         // 0 when the business is not GST registered
+	HSNCode        string    `json:"hsn_code,omitempty" bson:"hsn_code,omitempty"`               // required only in GST mode
 	CreatedAt      time.Time `json:"created_at" bson:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at" bson:"updated_at"`
 	Version        int       `json:"version" bson:"version"`
@@ -155,6 +155,15 @@ type Order struct {
 	DeliveredAt                        *time.Time     `json:"delivered_at,omitempty" bson:"delivered_at,omitempty"`
 	InvoiceNumber                      string         `json:"invoice_number,omitempty" bson:"invoice_number,omitempty"`
 	InvoiceDate                        *time.Time     `json:"invoice_date,omitempty" bson:"invoice_date,omitempty"`
+	InvoiceGSTRegistered               bool           `json:"invoice_gst_registered,omitempty" bson:"invoice_gst_registered,omitempty"`
+	InvoiceGSTModeSet                  bool           `json:"-" bson:"invoice_gst_mode_set,omitempty"`
+	InvoiceBusinessLegalName           string         `json:"-" bson:"invoice_business_legal_name,omitempty"`
+	InvoiceBusinessAddress             string         `json:"-" bson:"invoice_business_address,omitempty"`
+	InvoiceBusinessGSTIN               string         `json:"-" bson:"invoice_business_gstin,omitempty"`
+	InvoiceBusinessState               string         `json:"-" bson:"invoice_business_state,omitempty"`
+	InvoiceBusinessStateCode           string         `json:"-" bson:"invoice_business_state_code,omitempty"`
+	InvoiceShippingGSTPercent          int            `json:"-" bson:"invoice_shipping_gst_percent,omitempty"`
+	InvoiceShippingHSNCode             string         `json:"-" bson:"invoice_shipping_hsn_code,omitempty"`
 	CreditNotes                        []CreditNote   `json:"credit_notes,omitempty" bson:"credit_notes,omitempty"`
 	CreditNoteReconciliationRequired   bool           `json:"credit_note_reconciliation_required,omitempty" bson:"credit_note_reconciliation_required,omitempty"`
 	CreditNoteReconciliationRefundID   string         `json:"-" bson:"credit_note_reconciliation_refund_id,omitempty"`

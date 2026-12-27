@@ -9,12 +9,35 @@ import (
 	"testing"
 	"time"
 
+	"ecom-core-service/internal/config"
+
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
+
+func TestRegisteredCatalogValidationOnlyGatesEnabledProductionCheckout(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  *config.Config
+		want bool
+	}{
+		{"registered production checkout", &config.Config{Environment: "production", CheckoutEnabled: true, BusinessGSTRegistered: true}, true},
+		{"checkout disabled for catalog preparation", &config.Config{Environment: "production", CheckoutEnabled: false, BusinessGSTRegistered: true}, false},
+		{"non-GST checkout", &config.Config{Environment: "production", CheckoutEnabled: true, BusinessGSTRegistered: false}, false},
+		{"development", &config.Config{Environment: "development", CheckoutEnabled: true, BusinessGSTRegistered: true}, false},
+		{"nil config", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := requiresRegisteredCatalogValidation(tc.cfg); got != tc.want {
+				t.Fatalf("requiresRegisteredCatalogValidation() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestAnalyticsWindowUsesInclusiveISTBusinessDays(t *testing.T) {
 	now := time.Date(2026, time.December, 10, 20, 15, 0, 0, time.UTC) // 11 Dec in IST

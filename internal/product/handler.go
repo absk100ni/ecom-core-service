@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"ecom-core-service/internal/config"
 	"ecom-core-service/internal/models"
 	"ecom-core-service/pkg/cache"
 	"ecom-core-service/pkg/errcodes"
@@ -28,7 +29,7 @@ import (
 var log = logger.New("PRODUCT", "CATALOG")
 var _ = errcodes.EProdNotFound
 var hsnCodePattern = regexp.MustCompile(`^\d{4,8}$`)
-var requiredCSVColumns = []string{"name", "price_paise", "category", "stock", "weight", "length_cm", "width_cm", "height_cm", "gst_percent", "hsn_code"}
+var requiredCSVColumns = []string{"name", "price_paise", "category", "stock", "weight", "length_cm", "width_cm", "height_cm"}
 
 func parseRequiredNonNegativeInt(value string) (int, error) {
 	value = strings.TrimSpace(value)
@@ -52,9 +53,32 @@ const (
 type Handler struct {
 	db    *mongo.Database
 	cache *cache.Cache
+	cfg   *config.Config
 }
 
-func NewHandler(db *mongo.Database, c *cache.Cache) *Handler { return &Handler{db: db, cache: c} }
+func NewHandler(db *mongo.Database, c *cache.Cache, cfg *config.Config) *Handler {
+	return &Handler{db: db, cache: c, cfg: cfg}
+}
+
+func (h *Handler) gstRegistered() bool {
+	return h.cfg != nil && h.cfg.BusinessGSTRegistered
+}
+
+func (h *Handler) validateProductTax(gstPercent int, hsnCode string) error {
+	if !h.gstRegistered() {
+		if gstPercent != 0 || strings.TrimSpace(hsnCode) != "" {
+			return fmt.Errorf("GST percentage and HSN code must be empty when the business is not GST registered")
+		}
+		return nil
+	}
+	if gstPercent <= 0 || gstPercent > 100 {
+		return fmt.Errorf("GST percentage must be between 1 and 100")
+	}
+	if !hsnCodePattern.MatchString(hsnCode) {
+		return fmt.Errorf("HSN code must contain 4 to 8 digits")
+	}
+	return nil
+}
 
 func slugify(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
@@ -314,12 +338,8 @@ func (h *Handler) Create(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Product package length, width, and height must be greater than 0 cm"})
 		return
 	}
-	if product.GSTPercent <= 0 || product.GSTPercent > 100 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "GST percentage must be between 1 and 100"})
-		return
-	}
-	if !hsnCodePattern.MatchString(product.HSNCode) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "HSN code must contain 4 to 8 digits"})
+	if taxErr := h.validateProductTax(product.GSTPercent, product.HSNCode); taxErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": taxErr.Error()})
 		return
 	}
 	if product.Category == "" {
@@ -442,14 +462,24 @@ func (h *Handler) Update(c *gin.Context) {
 		}
 	}
 	if raw, ok := updates["gst_percent"]; ok {
-		if value, ok := raw.(float64); ok && (value <= 0 || value > 100) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "GST percentage must be between 1 and 100"})
+		value, valid := raw.(float64)
+		if !valid || (!h.gstRegistered() && value != 0) || (h.gstRegistered() && (value <= 0 || value > 100)) {
+			message := "GST percentage must be between 1 and 100"
+			if !h.gstRegistered() {
+				message = "GST percentage must be 0 when the business is not GST registered"
+			}
+			c.JSON(http.StatusBadRequest, gin.H{"error": message})
 			return
 		}
 	}
 	if raw, ok := updates["hsn_code"]; ok {
-		if value, ok := raw.(string); !ok || !hsnCodePattern.MatchString(value) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "HSN code must contain 4 to 8 digits"})
+		value, valid := raw.(string)
+		if !valid || (!h.gstRegistered() && strings.TrimSpace(value) != "") || (h.gstRegistered() && !hsnCodePattern.MatchString(value)) {
+			message := "HSN code must contain 4 to 8 digits"
+			if !h.gstRegistered() {
+				message = "HSN code must be empty when the business is not GST registered"
+			}
+			c.JSON(http.StatusBadRequest, gin.H{"error": message})
 			return
 		}
 	}
@@ -1161,7 +1191,11 @@ func (h *Handler) BulkUploadCSV(c *gin.Context) {
 		headerMap[strings.TrimSpace(strings.ToLower(h))] = i
 	}
 
-	for _, r := range requiredCSVColumns {
+	requiredColumns := append([]string{}, requiredCSVColumns...)
+	if h.gstRegistered() {
+		requiredColumns = append(requiredColumns, "gst_percent", "hsn_code")
+	}
+	for _, r := range requiredColumns {
 		if _, ok := headerMap[r]; !ok {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Missing required column: " + r})
 			return
@@ -1231,9 +1265,9 @@ func (h *Handler) BulkUploadCSV(c *gin.Context) {
 		gstPercent := 0
 		fmt.Sscanf(getVal("gst_percent"), "%d", &gstPercent)
 		hsnCode := getVal("hsn_code")
-		if gstPercent <= 0 || gstPercent > 100 || !hsnCodePattern.MatchString(hsnCode) {
+		if taxErr := h.validateProductTax(gstPercent, hsnCode); taxErr != nil {
 			failed++
-			errors = append(errors, name+": valid GST percentage and 4-8 digit HSN code are required")
+			errors = append(errors, name+": "+taxErr.Error())
 			continue
 		}
 
@@ -1378,6 +1412,7 @@ func (h *Handler) AdminList(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"products": products, "total": total, "page": page,
 		"limit": limit, "total_pages": totalPages,
+		"gst_registered": h.gstRegistered(),
 	})
 }
 

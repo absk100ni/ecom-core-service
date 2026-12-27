@@ -86,7 +86,7 @@ erDiagram
         int price "paise"
         int stock
         int advance_percent "nullable, default 20"
-        int gst_percent "0=default 18"
+        int gst_percent "0 when non-GST"
         string hsn_code
     }
     CARTS {
@@ -223,7 +223,7 @@ Legend: `||--o{` one-to-many · `||--o|` one-to-zero-or-one · `||--|{` one-to-o
 | `tags`, `is_active`, `sku`, `weight` | | soft-delete via `is_active` |
 | `stock` | int | **the** stock source of truth (see quirks re: dead InventoryItem) |
 | `advance_percent` | *int | nullable; nil → global default (20) |
-| `gst_percent`, `hsn_code` | | invoice tax inputs; 0/empty → `DEFAULT_GST_PERCENT`/`DEFAULT_HSN_CODE` |
+| `gst_percent`, `hsn_code` | | required in registered mode; zero/empty in non-GST mode |
 
 ### carts
 `_id`, `user_id` (unique — one cart per user), embedded `items[]`: `product_id, variant_id, name, price, quantity, image` (price refreshed against product at checkout).

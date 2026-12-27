@@ -2,6 +2,20 @@ package config
 
 import "testing"
 
+func TestLoadParsesExplicitGSTRegistrationMode(t *testing.T) {
+	t.Setenv("BUSINESS_GST_REGISTERED", "false")
+	cfg := Load()
+	if cfg.BusinessGSTRegistered || !cfg.BusinessGSTRegisteredSet || !cfg.BusinessGSTRegisteredValid {
+		t.Fatalf("false mode was not parsed explicitly: %+v", cfg)
+	}
+
+	t.Setenv("BUSINESS_GST_REGISTERED", "yes")
+	cfg = Load()
+	if !cfg.BusinessGSTRegisteredSet || cfg.BusinessGSTRegisteredValid {
+		t.Fatal("invalid registration mode must be rejected by production validation")
+	}
+}
+
 func TestValidateProductionAllowsDevelopment(t *testing.T) {
 	if err := ValidateProduction(&Config{Environment: "development"}); err != nil {
 		t.Fatalf("development should not require production integrations: %v", err)
@@ -28,11 +42,29 @@ func TestValidateProductionRejectsSharedGuestSecretAndUnsupportedGateway(t *test
 		PaymentGateway: "stripe", StripeSecretKey: "set", StripePublishableKey: "set", StripeWebhookSecret: "set",
 		ShipmozoPublicKey: "set", ShipmozoPrivateKey: "set", ShipmozoWarehouseID: "set",
 		S3Bucket: "assets", S3Region: "ap-south-1", S3PublicBaseURL: "https://assets.example.com",
+		BusinessGSTRegistered: true, BusinessGSTRegisteredSet: true, BusinessGSTRegisteredValid: true,
 		BusinessLegalName: "Business", BusinessAddress: "Address", BusinessGSTIN: "06ABCDE1234F1Z5", BusinessState: "Haryana", BusinessStateCode: "06",
 		ShippingGSTPercent: 18, ShippingHSNCode: "996812", StoreName: "LucubraElec", StoreURL: "https://lucubraelec.in",
 	}
 	if err := ValidateProduction(cfg); err == nil {
 		t.Fatal("expected shared guest secret and unsupported launch gateway to fail")
+	}
+}
+
+func TestValidateProductionAcceptsExplicitNonGSTConfiguration(t *testing.T) {
+	cfg := &Config{
+		Environment: "production", BindHost: "0.0.0.0", BindHostSet: true, CheckoutEnabled: false, CheckoutEnabledSet: true,
+		JWTSecret: "jwt-secret-32-characters-minimum-123", GuestTokenSecret: "guest-secret-32-characters-minimum", GoogleClientID: "google-client", CORSOrigins: "https://lucubraelec.in",
+		PartialPaymentEnabled: true, PartialPaymentDefaultPercent: 20, AllowFullCOD: false,
+		PaymentGateway: "razorpay", RazorpayKeyID: "configured", RazorpaySecret: "configured", RazorpayWebhookSecret: "configured",
+		ShipmozoPublicKey: "configured", ShipmozoPrivateKey: "configured", ShipmozoWarehouseID: "configured",
+		S3Bucket: "assets", S3Region: "ap-south-1", S3PublicBaseURL: "https://assets.example.com",
+		BusinessGSTRegistered: false, BusinessGSTRegisteredSet: true, BusinessGSTRegisteredValid: true,
+		BusinessLegalName: "Business", BusinessAddress: "Address", BusinessState: "Maharashtra",
+		StoreName: "LucubraElec", StoreURL: "https://lucubraelec.in",
+	}
+	if err := ValidateProduction(cfg); err != nil {
+		t.Fatalf("explicit non-GST configuration should pass without GSTIN or HSN: %v", err)
 	}
 }
 
@@ -44,6 +76,7 @@ func TestValidateProductionAcceptsCompleteConfiguration(t *testing.T) {
 		PaymentGateway: "razorpay", RazorpayKeyID: "configured", RazorpaySecret: "configured", RazorpayWebhookSecret: "configured",
 		ShipmozoPublicKey: "configured", ShipmozoPrivateKey: "configured", ShipmozoWarehouseID: "configured", ShippingWebhookToken: "configured",
 		S3Bucket: "assets", S3Region: "ap-south-1", S3PublicBaseURL: "https://assets.example.com",
+		BusinessGSTRegistered: true, BusinessGSTRegisteredSet: true, BusinessGSTRegisteredValid: true,
 		BusinessLegalName: "Business", BusinessAddress: "Address", BusinessGSTIN: "06ABCDE1234F1Z5", BusinessState: "Haryana", BusinessStateCode: "06",
 		ShippingGSTPercent: 18, ShippingHSNCode: "996812", StoreName: "LucubraElec", StoreURL: "https://lucubraelec.in",
 	}

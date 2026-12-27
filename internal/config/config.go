@@ -1,6 +1,9 @@
 package config
 
-import "os"
+import (
+	"os"
+	"strings"
+)
 
 type Config struct {
 	Port        string
@@ -80,15 +83,18 @@ type Config struct {
 	// Contact
 	ContactNotifyEmail string
 	// GST / Invoice
-	BusinessLegalName  string
-	BusinessAddress    string
-	BusinessGSTIN      string
-	BusinessState      string
-	BusinessStateCode  string
-	DefaultGSTPercent  int
-	DefaultHSNCode     string
-	ShippingGSTPercent int
-	ShippingHSNCode    string
+	BusinessGSTRegistered      bool
+	BusinessGSTRegisteredSet   bool
+	BusinessGSTRegisteredValid bool
+	BusinessLegalName          string
+	BusinessAddress            string
+	BusinessGSTIN              string
+	BusinessState              string
+	BusinessStateCode          string
+	DefaultGSTPercent          int
+	DefaultHSNCode             string
+	ShippingGSTPercent         int
+	ShippingHSNCode            string
 	// Returns
 	ReturnWindowDays int
 	// Order Expiry
@@ -107,6 +113,10 @@ type Config struct {
 func Load() *Config {
 	_, bindHostSet := os.LookupEnv("BIND_HOST")
 	environment := getEnv("ENVIRONMENT", "development")
+	businessGSTRegisteredValue, businessGSTRegisteredSet := os.LookupEnv("BUSINESS_GST_REGISTERED")
+	businessGSTRegisteredValue = strings.ToLower(strings.TrimSpace(businessGSTRegisteredValue))
+	businessGSTRegisteredValid := !businessGSTRegisteredSet || businessGSTRegisteredValue == "true" || businessGSTRegisteredValue == "false"
+	businessGSTRegistered := businessGSTRegisteredValue == "true"
 	checkoutValue, checkoutEnabledSet := os.LookupEnv("CHECKOUT_ENABLED")
 	checkoutEnabled := checkoutValue == "true"
 	if !checkoutEnabledSet {
@@ -174,6 +184,9 @@ func Load() *Config {
 		StoreName:                    getEnv("STORE_NAME", "ElectroMart"),
 		StoreURL:                     getEnv("STORE_URL", "https://electromart.in"),
 		ContactNotifyEmail:           getEnv("CONTACT_NOTIFY_EMAIL", ""),
+		BusinessGSTRegistered:        businessGSTRegistered,
+		BusinessGSTRegisteredSet:     businessGSTRegisteredSet,
+		BusinessGSTRegisteredValid:   businessGSTRegisteredValid,
 		BusinessLegalName:            getEnv("BUSINESS_LEGAL_NAME", ""),
 		BusinessAddress:              getEnv("BUSINESS_ADDRESS", ""),
 		BusinessGSTIN:                getEnv("BUSINESS_GSTIN", ""),
