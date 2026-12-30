@@ -37,9 +37,12 @@ Service: `ecom-core-service`. Set these under Variables, then redeploy.
 | `SHIPMOZO_PRIVATE_KEY` | Shipmozo dashboard → API keys | [ ] |
 | `SHIPMOZO_WAREHOUSE_ID` | Registered pickup warehouse id | [ ] |
 | `SHIPPING_WEBHOOK_TOKEN` | Random string; the same value goes in Shipmozo's webhook `x-api-key` header (section 3). Without it the shipping webhook is rejected in production. | [ ] |
-| `S3_BUCKET` | Private bucket name | [ ] |
-| `S3_REGION` | e.g. `ap-south-1` | [ ] |
-| `S3_PUBLIC_BASE_URL` | CloudFront HTTPS origin for images. Bucket itself stays private. | [ ] |
+| `STORAGE_PROVIDER` | `railway` (Railway Storage Bucket) or `aws` (S3 + CloudFront) | [ ] |
+| `S3_PUBLIC_BASE_URL` | railway: `https://<railway-backend-host>/api/v1/media`; aws: CloudFront HTTPS origin. Buckets stay private. | [ ] |
+| `STORAGE_BUCKET`, `STORAGE_ENDPOINT`, `STORAGE_REGION`, `STORAGE_ACCESS_KEY_ID`, `STORAGE_SECRET_ACCESS_KEY` | railway only: reference `${{Bucket.BUCKET}}`, `${{Bucket.ENDPOINT}}`, `${{Bucket.REGION}}`, `${{Bucket.ACCESS_KEY_ID}}`, `${{Bucket.SECRET_ACCESS_KEY}}` | [ ] |
+| `STORAGE_URL_STYLE` | railway only: `virtual` or `path`, as shown in the bucket's Credentials tab | [ ] |
+| `S3_BUCKET`, `S3_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | aws only | [ ] |
+| Railway bucket → Settings → Browser access (CORS) | railway only: add the admin production origin so the admin can PUT images | [ ] |
 | `BUSINESS_GST_REGISTERED` | Explicitly `false` for a non-GST business; set `true` only after registration | [ ] |
 | `BUSINESS_LEGAL_NAME` | Legal/proprietorship name (printed on invoices) | [ ] |
 | `BUSINESS_ADDRESS` | Real business address (printed on invoices) | [ ] |

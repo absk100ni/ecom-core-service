@@ -15,6 +15,7 @@ type Check struct {
 }
 
 func ProductionChecks(c *Config) []Check {
+	storageReady, storageDetail := StorageCheck(c)
 	gstModeReady := c.BusinessGSTRegisteredSet && c.BusinessGSTRegisteredValid
 	invoiceIdentityReady := c.BusinessLegalName != "" && c.BusinessAddress != "" && c.BusinessState != ""
 	shippingTaxReady := true
@@ -31,7 +32,7 @@ func ProductionChecks(c *Config) []Check {
 		{Name: "checkout_control", Required: true, Ready: c.CheckoutEnabledSet, Detail: "CHECKOUT_ENABLED must be explicitly configured in production"},
 		{Name: "partial_payment", Required: true, Ready: c.PartialPaymentEnabled && c.PartialPaymentDefaultPercent >= 1 && c.PartialPaymentDefaultPercent <= 100 && !c.AllowFullCOD, Detail: "Launch requires PARTIAL_PAYMENT_ENABLED=true, a 1-100 default advance, and ALLOW_FULL_COD=false"},
 		{Name: "shipping", Required: true, Ready: c.ShipmozoPublicKey != "" && c.ShipmozoPrivateKey != "" && c.ShipmozoWarehouseID != "", Detail: "Shipmozo credentials and warehouse are required; tracking uses authenticated polling"},
-		{Name: "storage", Required: true, Ready: c.S3Bucket != "" && c.S3Region != "" && c.S3PublicBaseURL != "", Detail: "S3 bucket, region and controlled public CDN origin are required"},
+		{Name: "storage", Required: true, Ready: storageReady, Detail: storageDetail},
 		{Name: "gst_registration_mode", Required: true, Ready: gstModeReady, Detail: "BUSINESS_GST_REGISTERED must be explicitly set to true or false"},
 		{Name: "invoice_identity", Required: true, Ready: invoiceIdentityReady, Detail: "Legal name, address and state are required; GSTIN and state code are additionally required when BUSINESS_GST_REGISTERED=true"},
 		{Name: "shipping_tax", Required: true, Ready: shippingTaxReady, Detail: "SHIPPING_GST_PERCENT and SHIPPING_HSN_CODE are required only when BUSINESS_GST_REGISTERED=true"},
