@@ -72,6 +72,27 @@ func TestCriticalRouteBypassesGlobalLimiter(t *testing.T) {
 	}
 }
 
+func TestPrefixExemptionCoversOnlyPathsUnderPrefix(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	limiter := &recordingLimiter{}
+	router := gin.New()
+	router.Use(RateLimitMiddlewareExcept(limiter, 60, time.Minute, "/api/v1/media/"))
+	ok := func(c *gin.Context) { c.Status(http.StatusNoContent) }
+	router.GET("/api/v1/media/*key", ok)
+	router.GET("/api/v1/mediax", ok)
+	router.GET("/api/v1/products", ok)
+	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/v1/media/products/a.jpg", nil))
+	if len(limiter.keys) != 0 {
+		t.Fatalf("media path consumed the global limit: %v", limiter.keys)
+	}
+	for _, path := range []string{"/api/v1/mediax", "/api/v1/products"} {
+		router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, nil))
+	}
+	if len(limiter.keys) != 2 {
+		t.Fatalf("non-media paths must stay rate limited, recorded %v", limiter.keys)
+	}
+}
+
 func TestMaxRequestBodyBytesRejectsOversizedBody(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()

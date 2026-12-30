@@ -87,18 +87,24 @@ func RateLimitMiddleware(shared rateLimiter, maxReq int, window time.Duration) g
 	return rateLimitMiddleware(shared, maxReq, window, nil)
 }
 
-// RateLimitMiddlewareExcept applies the same limiter while exempting exact paths
-// that must never be dropped by customer traffic, such as payment webhooks and
-// health probes.
+// RateLimitMiddlewareExcept applies the same limiter while exempting paths that
+// must never be dropped by customer traffic, such as payment webhooks and health
+// probes. An entry ending in "/" exempts every path under that prefix; such
+// routes are expected to attach their own dedicated limiter.
 func RateLimitMiddlewareExcept(shared rateLimiter, maxReq int, window time.Duration, excludedPaths ...string) gin.HandlerFunc {
 	excluded := make(map[string]struct{}, len(excludedPaths))
+	prefixes := make([]string, 0)
 	for _, path := range excludedPaths {
+		if strings.HasSuffix(path, "/") {
+			prefixes = append(prefixes, path)
+			continue
+		}
 		excluded[path] = struct{}{}
 	}
-	return rateLimitMiddleware(shared, maxReq, window, excluded)
+	return rateLimitMiddleware(shared, maxReq, window, excluded, prefixes...)
 }
 
-func rateLimitMiddleware(shared rateLimiter, maxReq int, window time.Duration, excluded map[string]struct{}) gin.HandlerFunc {
+func rateLimitMiddleware(shared rateLimiter, maxReq int, window time.Duration, excluded map[string]struct{}, excludedPrefixes ...string) gin.HandlerFunc {
 	type client struct {
 		limiter  *rate.Limiter
 		lastSeen time.Time
@@ -133,6 +139,12 @@ func rateLimitMiddleware(shared rateLimiter, maxReq int, window time.Duration, e
 		if _, skip := excluded[c.Request.URL.Path]; skip {
 			c.Next()
 			return
+		}
+		for _, prefix := range excludedPrefixes {
+			if strings.HasPrefix(c.Request.URL.Path, prefix) {
+				c.Next()
+				return
+			}
 		}
 		ip := c.ClientIP()
 		route := c.FullPath()

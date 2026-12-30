@@ -14,9 +14,10 @@ import (
 func TestProductionPresignRequiresPrivateDeliveryOrigin(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	handler := NewHandler(&config.Config{
-		Environment: "production",
-		S3Bucket:    "catalog-images",
-		S3Region:    "ap-south-1",
+		Environment:     "production",
+		StorageProvider: config.StorageProviderAWS,
+		S3Bucket:        "catalog-images",
+		S3Region:        "ap-south-1",
 	})
 	recorder := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(recorder)

@@ -143,8 +143,10 @@ func main() {
 	}
 	r.Use(cors.New(corsConfig))
 	r.Use(middleware.MaxRequestBodyBytes(10 << 20))
+	// Product-image redirects are exempt from the browsing limit because one page
+	// loads many images; the media route attaches its own higher limit.
 	r.Use(middleware.RateLimitMiddlewareExcept(appCache, 60, time.Minute,
-		"/live", "/ready", "/health", "/api/v1/payment/webhook", "/api/v1/shipping/webhook"))
+		"/live", "/ready", "/health", "/api/v1/payment/webhook", "/api/v1/shipping/webhook", config.MediaRoutePath+"/"))
 
 	// Serve local uploads in development
 	if !isProduction {
@@ -241,6 +243,9 @@ func main() {
 	{
 		// ==================== PUBLIC ====================
 		api.GET("/feature-flags", featureFlagService.Public)
+		mediaLimit := middleware.RateLimitMiddleware(appCache, 600, time.Minute)
+		api.GET("/media/*key", mediaLimit, uploadH.Media)
+		api.HEAD("/media/*key", mediaLimit, uploadH.Media)
 		api.GET("/checkout/status", func(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{"enabled": cfg.CheckoutEnabled})
 		})

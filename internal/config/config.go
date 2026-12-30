@@ -56,10 +56,23 @@ type Config struct {
 	ShiprocketToken string
 	// Notification
 	NotificationURL string
-	// Storage
-	S3Bucket        string
-	S3Region        string
-	S3PublicBaseURL string // CDN base URL for public access
+	// Storage. StorageProvider selects the object store used for product images:
+	// "aws" (S3 + CDN origin) or "railway" (Railway Storage Bucket served through
+	// the backend media redirect). S3PublicBaseURL is the public image origin for
+	// both providers.
+	StorageProvider        string
+	S3Bucket               string
+	S3Region               string
+	S3PublicBaseURL        string
+	AWSAccessKeyID         string
+	AWSSecretAccessKey     string
+	AWSSessionToken        string
+	StorageBucket          string
+	StorageEndpoint        string
+	StorageRegion          string
+	StorageAccessKeyID     string
+	StorageSecretAccessKey string
+	StorageURLStyle        string
 	// Admin
 	AdminEmail    string
 	AdminPassword string
@@ -164,9 +177,19 @@ func Load() *Config {
 		WarehousePincode:             getEnv("WAREHOUSE_PINCODE", "110001"),
 		ShiprocketToken:              getEnv("SHIPROCKET_TOKEN", ""),
 		NotificationURL:              getEnv("NOTIFICATION_SERVICE_URL", "http://localhost:9090"),
+		StorageProvider:              strings.ToLower(strings.TrimSpace(getEnv("STORAGE_PROVIDER", StorageProviderAWS))),
 		S3Bucket:                     getEnv("S3_BUCKET", ""),
 		S3Region:                     getEnv("S3_REGION", "ap-south-1"),
 		S3PublicBaseURL:              getEnv("S3_PUBLIC_BASE_URL", ""),
+		AWSAccessKeyID:               getEnv("AWS_ACCESS_KEY_ID", ""),
+		AWSSecretAccessKey:           getEnv("AWS_SECRET_ACCESS_KEY", ""),
+		AWSSessionToken:              getEnv("AWS_SESSION_TOKEN", ""),
+		StorageBucket:                strings.TrimSpace(getEnv("STORAGE_BUCKET", "")),
+		StorageEndpoint:              strings.TrimSpace(getEnv("STORAGE_ENDPOINT", "")),
+		StorageRegion:                strings.TrimSpace(getEnv("STORAGE_REGION", "")),
+		StorageAccessKeyID:           getEnv("STORAGE_ACCESS_KEY_ID", ""),
+		StorageSecretAccessKey:       getEnv("STORAGE_SECRET_ACCESS_KEY", ""),
+		StorageURLStyle:              strings.ToLower(strings.TrimSpace(getEnv("STORAGE_URL_STYLE", StorageURLStyleVirtual))),
 		AdminEmail:                   getEnv("ADMIN_EMAIL", ""),
 		AdminPassword:                getEnv("ADMIN_PASSWORD", ""),
 		SMTPHost:                     getEnv("SMTP_HOST", ""),

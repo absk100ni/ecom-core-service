@@ -22,15 +22,16 @@ var _ = errcodes.EUpldFailed
 
 type Handler struct {
 	cfg *config.Config
+	now func() time.Time
 }
 
 func NewHandler(cfg *config.Config) *Handler {
-	return &Handler{cfg: cfg}
+	return &Handler{cfg: cfg, now: time.Now}
 }
 
 // PresignedURL — POST /admin/uploads/presign
-// When S3_BUCKET is set, returns a properly-formed presigned URL pattern.
-// TODO: integrate github.com/aws/aws-sdk-go-v2 when network is available for `go get`.
+// Returns a short-lived signed PUT URL for the bucket selected by
+// STORAGE_PROVIDER and the stable public URL to store on the product.
 func (h *Handler) PresignedURL(c *gin.Context) {
 	var req struct {
 		Filename    string `json:"filename" binding:"required"`
@@ -54,7 +55,17 @@ func (h *Handler) PresignedURL(c *gin.Context) {
 	slug := slugify(strings.TrimSuffix(req.Filename, filepath.Ext(req.Filename)))
 	key := fmt.Sprintf("products/%s-%s%s", uuid.New().String()[:8], slug, ext)
 
-	if h.cfg.S3Bucket == "" {
+	store, configured, storeErr := resolveStore(h.cfg)
+	if storeErr != nil {
+		log.ErrorWithCode("presign", errcodes.EUpldFailed.Code, "Upload storage is misconfigured", "provider", h.cfg.StorageProvider, "err", storeErr.Error())
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": storeErr.Error(), "code": errcodes.EUpldFailed.Code})
+		return
+	}
+	if !configured {
+		if h.cfg.Environment == "production" {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Upload storage is not configured", "code": errcodes.EUpldFailed.Code})
+			return
+		}
 		// Local /tmp fallback for dev
 		publicURL := fmt.Sprintf("http://localhost:%s/uploads/%s", h.cfg.Port, key)
 		c.JSON(http.StatusOK, gin.H{
@@ -62,45 +73,48 @@ func (h *Handler) PresignedURL(c *gin.Context) {
 			"public_url": publicURL,
 			"key":        key,
 			"mock":       true,
-			"message":    "S3 not configured. Set S3_BUCKET for real uploads.",
+			"message":    "Storage not configured. Set the bucket for STORAGE_PROVIDER for real uploads.",
 		})
 		return
 	}
 
-	// S3 presigned URL — CDN base if configured, else S3 direct
-	publicBase := h.cfg.S3PublicBaseURL
-	if publicBase == "" {
-		if h.cfg.Environment == "production" {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"error": "Private image delivery is not configured; set S3_PUBLIC_BASE_URL to the approved CDN origin",
-				"code":  errcodes.EUpldFailed.Code,
-			})
-			return
-		}
-		publicBase = fmt.Sprintf("https://%s.s3.%s.amazonaws.com", h.cfg.S3Bucket, h.cfg.S3Region)
-	}
-	publicURL := strings.TrimRight(publicBase, "/") + "/" + key
-
-	// NOTE: Presigned PUT URL via stdlib SigV4 (see presign.go — verified
-	// against the official AWS documentation test vector). Credentials come
-	// from the standard env chain vars. Only the `host` header is signed, so
-	// the client PUT may send any Content-Type.
-	accessKey := os.Getenv("AWS_ACCESS_KEY_ID")
-	secretKey := os.Getenv("AWS_SECRET_ACCESS_KEY")
-	sessionToken := os.Getenv("AWS_SESSION_TOKEN")
-	if accessKey == "" || secretKey == "" {
-		log.ErrorWithCode("presign", errcodes.EUpldFailed.Code, "S3_BUCKET set but AWS credentials missing", "bucket", h.cfg.S3Bucket)
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Upload storage misconfigured", "code": errcodes.EUpldFailed.Code})
-		return
-	}
-	host := fmt.Sprintf("%s.s3.%s.amazonaws.com", h.cfg.S3Bucket, h.cfg.S3Region)
-	uploadURL := presignS3URL("PUT", host, "/"+key, h.cfg.S3Region, accessKey, secretKey, sessionToken, 15*time.Minute, time.Now())
-
+	// Presigned PUT via stdlib SigV4 (see presign.go). Only the host header is
+	// signed, so the browser may send its file Content-Type.
 	c.JSON(http.StatusOK, gin.H{
-		"upload_url": uploadURL,
-		"public_url": publicURL,
+		"upload_url": store.signedURL(http.MethodPut, key, uploadURLTTL, time.Now()),
+		"public_url": store.publicURL(key),
 		"key":        key,
 	})
+}
+
+// Media — GET/HEAD /api/v1/media/*key
+// Railway buckets cannot be public, so stable product-image URLs point here and
+// are redirected to a short-lived signed bucket URL. The image bytes are served
+// by the bucket, not proxied through this service.
+func (h *Handler) Media(c *gin.Context) {
+	if h.cfg.StorageProvider != config.StorageProviderRailway {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Not found"})
+		return
+	}
+	key := strings.TrimPrefix(c.Param("key"), "/")
+	if !mediaKeyPattern.MatchString(key) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Not found"})
+		return
+	}
+	store, configured, storeErr := resolveStore(h.cfg)
+	if storeErr != nil || !configured {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Image storage is unavailable", "code": errcodes.EUpldFailed.Code})
+		return
+	}
+	now := h.now().UTC()
+	windowStart := now.Truncate(mediaSignWindow)
+	cacheFor := windowStart.Add(mediaSignWindow).Sub(now)
+	if cacheFor < minRedirectAge {
+		cacheFor = minRedirectAge
+	}
+	c.Header("Cache-Control", fmt.Sprintf("public, max-age=%d", int(cacheFor/time.Second)))
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Redirect(http.StatusFound, store.signedURL(http.MethodGet, key, mediaURLTTL, windowStart))
 }
 
 // DirectUpload — POST /admin/upload/image (multipart)
@@ -126,7 +140,8 @@ func (h *Handler) DirectUpload(c *gin.Context) {
 
 	uniqueName := fmt.Sprintf("%s-%d%s", uuid.New().String()[:8], time.Now().Unix(), ext)
 
-	if h.cfg.S3Bucket == "" {
+	_, configured, storeErr := resolveStore(h.cfg)
+	if !configured && storeErr == nil && h.cfg.Environment != "production" {
 		uploadDir := "/tmp/ecom-uploads/products"
 		os.MkdirAll(uploadDir, 0755)
 		destPath := filepath.Join(uploadDir, uniqueName)
@@ -143,11 +158,10 @@ func (h *Handler) DirectUpload(c *gin.Context) {
 		return
 	}
 
-	// Production uploads must use the presigned PUT flow. This endpoint cannot
-	// truthfully accept a file when S3 is configured because it does not have an
-	// S3 upload client; returning a made-up URL would lose the image silently.
+	// Bucket uploads must use the presigned PUT flow. This endpoint has no bucket
+	// upload client; returning a made-up URL would lose the image silently.
 	c.JSON(http.StatusNotImplemented, gin.H{
-		"error": "Direct upload is unavailable for S3 storage; request a presigned upload URL",
+		"error": "Direct upload is unavailable for bucket storage; request a presigned upload URL",
 		"code":  errcodes.EUpldFailed.Code,
 	})
 }
